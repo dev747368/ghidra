@@ -535,6 +535,25 @@ public abstract class AbstractIntegerDataType extends BuiltIn implements ArraySt
 	}
 
 	/**
+	 * Get a Signed Integer data-type instance of the requested size, using a data type who's
+	 * size will not change if migrated to a different arch, preferring "intXX_t" types if
+	 * available. 
+	 * 
+	 * @param size data type size, sizes greater than 8 (and other than 16) will cause an undefined
+	 *            type to be returned.
+	 * @return signed integer data type
+	 */
+	public static DataType getSignedFixedLenDataType(int size) {
+		return switch (size) {
+			case 1 -> Int8TDataType.dataType;
+			case 2 -> Int16TDataType.dataType;
+			case 4 -> Int32TDataType.dataType;
+			case 8 -> Int64TDataType.dataType;
+			default -> getSignedDataType(size, null);
+		};
+	}
+
+	/**
 	 * Returns all built-in signed integer data-types.
 	 * 
 	 * @param dtm optional program data-type manager, if specified generic data-types will be
@@ -604,6 +623,25 @@ public abstract class AbstractIntegerDataType extends BuiltIn implements ArraySt
 			}
 		}
 		return getUnsignedTypes()[size - 1];
+	}
+
+	/**
+	 * Get an Unsigned Integer data-type instance of the requested size, using a data type who's
+	 * size will not change if migrated to a different arch, preferring "uintXX_t" types if
+	 * available. 
+	 * 
+	 * @param size data type size, sizes greater than 8 (and other than 16) will cause an undefined
+	 *            type to be returned.
+	 * @return unsigned integer data type
+	 */
+	public static DataType getUnsignedFixedLenDataType(int size) {
+		return switch (size) {
+			case 1 -> UInt8TDataType.dataType;
+			case 2 -> UInt16TDataType.dataType;
+			case 4 -> UInt32TDataType.dataType;
+			case 8 -> UInt64TDataType.dataType;
+			default -> getUnsignedDataType(size, null);
+		};
 	}
 
 	/**

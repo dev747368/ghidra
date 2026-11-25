@@ -38,7 +38,7 @@ import ghidra.util.task.TaskMonitor;
 public class EhFrameHeaderSection {
 
 	/* Class Constants */
-	public static final String EH_FRAME_HEADER_BLOCK_NAME = ".eh_frame_hdr";
+	public static final String EH_FRAME_HEADER_BLOCK_NAME = "eh_frame_hdr";
 
 	/* Class Members */
 	private Program program;
@@ -63,7 +63,7 @@ public class EhFrameHeaderSection {
 	public int analyze(TaskMonitor monitor) throws MemoryAccessException,
 			AddressOutOfBoundsException, ExceptionHandlerFrameException {
 
-		MemoryBlock memBlock = program.getMemory().getBlock(EH_FRAME_HEADER_BLOCK_NAME);
+		MemoryBlock memBlock = MemBlockFinder.getBlock(program, EH_FRAME_HEADER_BLOCK_NAME);
 
 		if (memBlock != null && !monitor.isCancelled()) {
 			return analyzeSection(memBlock, monitor);

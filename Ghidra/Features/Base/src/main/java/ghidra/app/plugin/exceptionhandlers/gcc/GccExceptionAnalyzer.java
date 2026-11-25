@@ -15,14 +15,15 @@
  */
 package ghidra.app.plugin.exceptionhandlers.gcc;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.stream.Collectors;
 
 import ghidra.app.cmd.comments.SetCommentCmd;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
-import ghidra.app.plugin.core.analysis.AutoAnalysisManagerListener;
-import ghidra.app.plugin.exceptionhandlers.gcc.sections.*;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.EhFrameHeaderSection;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.FrameSectionAnalyzer;
 import ghidra.app.plugin.exceptionhandlers.gcc.structures.ehFrame.ExceptionHandlerFrameException;
 import ghidra.app.plugin.exceptionhandlers.gcc.structures.gccexcepttable.*;
 import ghidra.app.services.*;
@@ -42,6 +43,9 @@ import ghidra.util.task.TaskMonitor;
  */
 public class GccExceptionAnalyzer extends AbstractAnalyzer {
 
+	private static final String DEBUG_FRAME_BLOCK_NAME = "debug_frame";
+	private static final String EH_FRAME_BLOCK_NAME = "eh_frame";
+
 	public static final String NAME = "GCC Exception Handlers";
 	public static final String DESCRIPTION =
 		"Locates and annotates exception-handling infrastructure installed by the GCC compiler";
@@ -53,9 +57,7 @@ public class GccExceptionAnalyzer extends AbstractAnalyzer {
 	private static final boolean OPTION_DEFAULT_CREATE_TRY_CATCHS_ENABLED = true;
 	private boolean createTryCatchCommentsEnabled = OPTION_DEFAULT_CREATE_TRY_CATCHS_ENABLED;
 
-	private Set<Program> visitedPrograms = new HashSet<>();
-	private AutoAnalysisManagerListener analysisListener =
-		(manager, isCancelled) -> visitedPrograms.remove(manager.getProgram());
+	private long lastTxId = -1;
 
 	/**
 	 * Creates an analyzer for marking up the GCC exception handling information.
@@ -65,26 +67,6 @@ public class GccExceptionAnalyzer extends AbstractAnalyzer {
 		super(NAME, DESCRIPTION, AnalyzerType.BYTE_ANALYZER);
 		setDefaultEnablement(true);
 		setPriority(AnalysisPriority.FORMAT_ANALYSIS.after().after());
-	}
-
-	private MemoryBlock getBlock(Program program, String name) {
-		return program.getMemory().getBlock(name);
-	}
-
-	private boolean hasBlock(Program program, String name) {
-		return getBlock(program, name) != null;
-	}
-
-	private boolean hasBlockWithPrefix(Program program, String prefix) {
-
-		for (MemoryBlock block : program.getMemory().getBlocks()) {
-
-			if (block.getName().startsWith(prefix)) {
-				return true;
-			}
-
-		}
-		return false;
 	}
 
 	private boolean hasARMSection(Program program) {
@@ -97,7 +79,7 @@ public class GccExceptionAnalyzer extends AbstractAnalyzer {
 //
 //		return hasArmExIdx || hasArmExTab;
 	}
-
+	
 	@Override
 	public boolean canAnalyze(Program program) {
 
@@ -114,12 +96,11 @@ public class GccExceptionAnalyzer extends AbstractAnalyzer {
 		}
 
 		boolean hasEHFrameHeader =
-			hasBlock(program, EhFrameHeaderSection.EH_FRAME_HEADER_BLOCK_NAME);
+			MemBlockFinder.hasBlock(program, EhFrameHeaderSection.EH_FRAME_HEADER_BLOCK_NAME);
 
-		boolean hasEHFrame = hasBlock(program, EhFrameSection.EH_FRAME_BLOCK_NAME);
+		boolean hasEHFrame = MemBlockFinder.hasBlock(program, EH_FRAME_BLOCK_NAME);
 
-		boolean hasDebugFrame =
-			hasBlockWithPrefix(program, DebugFrameSection.DEBUG_FRAME_BLOCK_NAME);
+		boolean hasDebugFrame = MemBlockFinder.hasBlockWithPrefix(program, DEBUG_FRAME_BLOCK_NAME);
 
 		return hasEHFrame || hasEHFrameHeader || hasARMSection(program) || hasDebugFrame;
 	}
@@ -128,26 +109,20 @@ public class GccExceptionAnalyzer extends AbstractAnalyzer {
 	public boolean added(Program program, AddressSetView addedLocationAddresses,
 			TaskMonitor monitor, MessageLog log) throws CancelledException {
 
-		if (visitedPrograms.contains(program)) {
+		long txId = program.getCurrentTransactionInfo().getID();
+		if (txId == lastTxId) {
+			// Only run once per analysis session - as denoted by being in the same transaction
 			return true;
 		}
-
-		AutoAnalysisManager analysisManager = AutoAnalysisManager.getAnalysisManager(program);
-		analysisManager.addListener(analysisListener);
+		lastTxId = txId;
 
 		monitor.setMessage("Analyzing GCC exception-handling artifacts");
-		monitor.setIndeterminate(true);
-		monitor.setShowProgressValue(false);
 
 		handleStandardSections(program, monitor, log);
 
-		handleDebugFrameSection(program, monitor, log);
+		handleDebugFrameSections(program, monitor, log);
 
 		// handleArmSections(program, monitor, log);
-
-		visitedPrograms.add(program);
-		monitor.setIndeterminate(false);
-		monitor.setShowProgressValue(true);
 
 		return true;
 	}
@@ -160,19 +135,19 @@ public class GccExceptionAnalyzer extends AbstractAnalyzer {
 	private void handleStandardSections(Program program, TaskMonitor monitor, MessageLog log)
 			throws CancelledException {
 
-		int fdeTableCount = analyzeEhFrameHeaderSection(program, monitor, log);
-		// If the EHFrameHeader doesn't exist, the fdeTableCount will be 0.
+		analyzeEhFrameHeaderSection(program, monitor, log);
 
 		monitor.checkCancelled();
 
-		try {
-			/*
-			 * If the .eh_frame section exists, build the structures
-			 * contained within this program section.
-			 */
+		/*
+		 * If the .eh_frame section exists, build the structures
+		 * contained within this program section.
+		 */
 
-			EhFrameSection ehframeSection = new EhFrameSection(monitor, program);
-			List<RegionDescriptor> regions = ehframeSection.analyze(fdeTableCount);
+		MemoryBlock ehFrameMemBlock = MemBlockFinder.getBlock(program, EH_FRAME_BLOCK_NAME);
+		if (ehFrameMemBlock != null) {
+			FrameSectionAnalyzer fsa = new FrameSectionAnalyzer(program, ehFrameMemBlock, false);
+			List<RegionDescriptor> regions = fsa.analyze(log, monitor);
 
 			AddressSet ehProtected = new AddressSet();
 			monitor.initialize(getCallSiteRecordCount(regions), "Marking up Call Site records");
@@ -188,12 +163,28 @@ public class GccExceptionAnalyzer extends AbstractAnalyzer {
 					}
 				}
 			}
+		}
+	}
 
+	private void handleDebugFrameSections(Program program, TaskMonitor monitor, MessageLog log)
+			throws CancelledException {
+
+		List<RegionDescriptor> descriptors = new ArrayList<>();
+
+		for (MemoryBlock block : MemBlockFinder.getBlocksWithPrefix(program,
+			DEBUG_FRAME_BLOCK_NAME)) {
+			monitor.checkCancelled();
+			List<RegionDescriptor> memBlockRegions =
+				handleDebugFrameSection(program, block, log, monitor);
+				descriptors.addAll(memBlockRegions);
 		}
-		catch (MemoryAccessException | ExceptionHandlerFrameException e) {
-			log.appendMsg("Error analyzing GCC exception tables");
-			log.appendException(e);
-		}
+	}
+
+	private List<RegionDescriptor> handleDebugFrameSection(Program program, MemoryBlock memBlock,
+			MessageLog log, TaskMonitor monitor) throws CancelledException {
+		FrameSectionAnalyzer fsa = new FrameSectionAnalyzer(program, memBlock, true /* DWARF */);
+		List<RegionDescriptor> regions = fsa.analyze(log, monitor);
+		return regions;
 	}
 
 	private int getCallSiteRecordCount(List<RegionDescriptor> regions) {
@@ -372,41 +363,6 @@ public class GccExceptionAnalyzer extends AbstractAnalyzer {
 			log.appendException(e);
 		}
 		return 0;
-	}
-
-//	private void handleArmSections(Program program, TaskMonitor monitor, MessageLog log)
-//			throws CancelledException {
-//
-//		try {
-//			ARMExIdxSection exIdxSection = new ARMExIdxSection(program);
-//			exIdxSection.analyze(monitor);
-//		}
-//		catch (MemoryAccessException | ExceptionHandlerFrameException e) {
-//			log.appendMsg("Error analyzing GCC ARM exception tables");
-//			log.appendException(e);
-//		}
-//
-//		try {
-//			ARMExTabSection exTabSection = new ARMExTabSection(program);
-//			exTabSection.analyze(monitor);
-//		}
-//		catch (MemoryAccessException e) {
-//			log.appendMsg("Error analyzing GCC ARM exception tables");
-//			log.appendException(e);
-//		}
-//	}
-
-	private void handleDebugFrameSection(Program program, TaskMonitor monitor, MessageLog log)
-			throws CancelledException {
-
-		try {
-			DebugFrameSection debugFrameSection = new DebugFrameSection(monitor, program);
-			debugFrameSection.analyze();
-		}
-		catch (MemoryAccessException | ExceptionHandlerFrameException e) {
-			log.appendMsg("Error analyzing GCC DebugFrame exception tables");
-			log.appendException(e);
-		}
 	}
 
 	/**

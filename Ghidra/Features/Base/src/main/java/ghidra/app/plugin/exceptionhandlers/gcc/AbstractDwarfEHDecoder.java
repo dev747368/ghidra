@@ -73,12 +73,7 @@ abstract class AbstractDwarfEHDecoder implements DwarfEHDecoder {
 			case 4:
 				return readDWord(program, addr);
 			case 8:
-				long base = readDWord(program, addr);
-				// long ex = readDWord(program, addr.add(4));
-				// if (ex == 0) {
-				// return (ex << 32) + base;
-				// }
-				return base;
+				return readQWord(program, addr); // Note: previous code was just reading dword.  see git history
 
 			default:
 				throw new AddressTranslationException(

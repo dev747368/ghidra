@@ -305,6 +305,17 @@ public class BinaryReader {
 	}
 
 	/**
+	 * Advances the current index by the specified amount.
+	 * 
+	 * @param count number of bytes to advance the index
+	 * @return new index
+	 */
+	public long skip(long count) {
+		currentIndex += count;
+		return currentIndex;
+	}
+
+	/**
 	 * Returns the current index value.
 	 * @return the current index value
 	 */

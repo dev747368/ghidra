@@ -15,23 +15,26 @@
  */
 package ghidra.app.plugin.exceptionhandlers.gcc.structures.ehFrame;
 
-import ghidra.app.cmd.comments.SetCommentCmd;
-import ghidra.app.cmd.data.CreateArrayCmd;
-import ghidra.app.cmd.data.CreateDataCmd;
+import java.io.IOException;
+
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
-import ghidra.app.plugin.exceptionhandlers.gcc.*;
-import ghidra.app.plugin.exceptionhandlers.gcc.sections.CieSource;
-import ghidra.app.plugin.exceptionhandlers.gcc.sections.DebugFrameSection;
+import ghidra.app.plugin.exceptionhandlers.gcc.RegionDescriptor;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.*;
 import ghidra.app.plugin.exceptionhandlers.gcc.structures.gccexcepttable.LSDATable;
-import ghidra.app.util.bin.LEB128Info;
+import ghidra.app.util.bin.*;
+import ghidra.app.util.bin.format.dwarf.DWARFLengthValue;
+import ghidra.app.util.bin.format.dwarf.DWARFUtil;
 import ghidra.program.model.address.*;
 import ghidra.program.model.data.*;
+import ghidra.program.model.data.DataUtilities.ClearDataMode;
 import ghidra.program.model.listing.*;
-import ghidra.program.model.mem.*;
+import ghidra.program.model.mem.MemoryAccessException;
+import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.*;
 import ghidra.program.model.util.CodeUnitInsertionException;
-import ghidra.util.DataConverter;
+import ghidra.util.InvalidNameException;
 import ghidra.util.Msg;
+import ghidra.util.exception.DuplicateNameException;
 import ghidra.util.exception.InvalidInputException;
 import ghidra.util.task.TaskMonitor;
 
@@ -70,614 +73,327 @@ import ghidra.util.task.TaskMonitor;
  * }
  * </pre>
  */
-public class FrameDescriptionEntry extends GccAnalysisClass {
+public class FrameDescriptionEntry implements FrameRecordContainer.Element {
 
-	/* Class Constants */
-	private static final int DWORD_LEN = DWordDataType.dataType.getLength();
-	private static final int QWORD_LEN = QWordDataType.dataType.getLength();
-	private static final int BYTE_LEN = ByteDataType.dataType.getLength();
-
-	/* Class Members */
-	private byte[] augmentationData;
-	private byte[] augmentationDataEx;
-	private byte[] callFrameInstructions;
-	private boolean hasExtLength;
-	private boolean endOfFrame = false;
-	private int intLength;
-	private int intPtr;
-	private int intAugmentationDataLength;
-	private int intAugmentationDataExLength = 0;
-	private int intPcRange;
-	private int curSize;
-
-	private CieSource cieSource;
+	private Address address;
 
 	private Cie cie;
 
-	private Address baseAddress;
+	private DWARFLengthValue lenInfo;
+	private DecodedValue cieAddrVal;
 
-	private String cieAugmentationString;
-	private Address nextAddress;
-
-	private Address pcBeginAddr = Address.NO_ADDRESS;
+	private DecodedValue pcBeginVal;
+	private DecodedValue pcRangeVal;
 	private Address pcEndAddr = Address.NO_ADDRESS;
 
-	private Address augmentationDataAddr = Address.NO_ADDRESS;
-	private Address augmentationDataExAddr = Address.NO_ADDRESS;
+	private LEB128Info augDataLen;
+	private DecodedValue lsdaPtr;
+	private int initialInstructionCount;
+	private RegionDescriptor region;
+	private DecodedValue augDataExPtr;
 
 	/**
-	 * Constructor for a frame descriptor entry.
-	 * <br>Note: The <code>create(Address)</code> method must be called after constructing a 
-	 * <code>FrameDescriptionEntry</code> to associate it with an address before any of its 
-	 * "get..." methods are called.
+	 * Constructor for a Frame Descriptor Entry.
 	 * 
-	 * @param monitor a status monitor for tracking progress and allowing cancelling when creating
-	 * an FDE.
-	 * @param program the program where this will create an FDE.
-	 * @param cieSource the call frame information entry for this FDE.
+	 * @param address  address of FDE struct
 	 */
-	public FrameDescriptionEntry(TaskMonitor monitor, Program program, CieSource cieSource) {
-		super(monitor, program);
-
-		this.hasExtLength = false;
-		this.intAugmentationDataLength = 0; // new byte[4];
-
-		this.cieSource = cieSource;
-
-		this.curSize = 0;
-		this.intPtr = 0;
-		this.intPcRange = 0;
-		super.init(program);
+	public FrameDescriptionEntry(Address address) {
+		this.address = address;
 	}
 
-	private int getPointerDecodeSize(Program theProgram) {
-		AddressSpace defaultAddressSpace = theProgram.getAddressFactory().getDefaultAddressSpace();
-		Address maxAddress = defaultAddressSpace.getMaxAddress();
-		int pointerSize = maxAddress.getPointerSize();
-		switch (pointerSize) {
-			case 3:
-				return 4; // 3 uses 4 bytes
+	@Override
+	public Address getAddress() {
+		return address;
+	}
 
-			case 5:
-			case 6:
-			case 7:
-				return 8; // 5 thru 7 use 8 bytes
+	@Override
+	public Address getNextAddress() {
+		return lenInfo != null ? address.add(lenInfo.length() + lenInfo.lenLength()) : null;
+	}
 
-			default:
-				return pointerSize;
+
+	@Override
+	public void read(FrameRecordContainer container) throws MemoryAccessException, IOException {
+
+		Program program = container.getProgram();
+		boolean isDebugFrame = container.isDwarfDebugFrame();
+
+		MemoryBlock ehblock = program.getMemory().getBlock(address);
+		RegionDescriptor newRegion = new RegionDescriptor(ehblock);
+
+		BinaryReader br = new BinaryReader(new MemoryByteProvider(program.getMemory(), address),
+			!program.getMemory().isBigEndian());
+
+		lenInfo = DWARFLengthValue.read(br);
+		if (lenInfo.length() < 0 || lenInfo.length() > FrameRecordContainer.MAX_SANE_ELEMENT_LEN) {
+			throw new IOException(
+				"FDE length too long: %d at %s".formatted(lenInfo.length(), address));
 		}
-	}
 
-	private DataType getAddressSizeDataType() {
-		int pointerDecodeSize = getPointerDecodeSize(program);
-		switch (pointerDecodeSize) {
-			case 2:
-				return new WordDataType();
-			case 4:
-				return new DWordDataType();
-			case 8:
-				return new QWordDataType();
-			default:
-				throw new IllegalArgumentException(
-					"Unhandled pointer size -- " + pointerDecodeSize + " bytes");
+		// end-of-list marker (typically should be caught earlier by FrameRecordContainer) 
+		if (lenInfo.length() == 0) {
+			return;
 		}
-	}
 
-	/**
-	 * Creates the FDE Length field at the specified address.
-	 * 
-	 * @param addr Address at which the FDE length field should be created.
-	 * @return Address immediately following the FDE Length field.
-	 * @throws MemoryAccessException if the required memory can't be read
-	 */
-	private Address createFdeLength(Address addr) throws MemoryAccessException {
+		int expectedLen = (int) (lenInfo.length() + lenInfo.lenLength());
 
-		/* 
-		 * Create a new FDE Length field at the specified address 
-		 * and sets an appropriate comment for the new structure.
-		 */
-		String comment = "(FDE) Length";
-		createAndCommentData(program, addr, dwordDT, comment, CommentType.EOL);
-		intLength = program.getMemory().getInt(addr);
+		// restrict our view to just the expected range
+		br = new BinaryReader(
+			new MemoryByteProvider(program.getMemory(), address, address.add(expectedLen)),
+			!program.getMemory().isBigEndian());
+		br.setPointerIndex(lenInfo.lenLength());
 
-		return addr.add(DWORD_LEN);
-	}
+		Address ciePtrAddr = address.add(br.getPointerIndex());
+		long rawCieLoc =
+			isDebugFrame ? br.readNextUnsignedValue(lenInfo.intSize()) : br.readNextUnsignedInt();
+		long badCieLocVal = isDebugFrame ? FrameRecordContainer.getDwarfFFs(lenInfo) : 0;
+		if (rawCieLoc == badCieLocVal) {
+			throw new IOException(
+				"Bad CIE reference pointer %#x for FDE at %s".formatted(rawCieLoc, address));
+		}
+		Address cieAddr = isDebugFrame
+				? address.getNewAddress(rawCieLoc)
+				: ciePtrAddr.subtract(rawCieLoc);
 
-	/**
-	 * Creates the pointer to this FDE's associated CIE
-	 *
-	 * @param addr Address at which the CIE Pointer should be created.
-	 * @return Address immediately following the CIE Pointer field.
-	 * @throws MemoryAccessException if the required memory can't be read
-	 * @throws ExceptionHandlerFrameException if there is an error creating the information.
-	 */
-	private Address createCiePointer(Address addr)
-			throws MemoryAccessException, ExceptionHandlerFrameException {
-		/*
-		 * Create a new CIE Pointer field at the specified address and sets an
-		 * appropriate comment for the new structure.
-		 */
-		String comment = "(FDE) CIE Reference Pointer ";
+		cieAddrVal = new DecodedValue(ciePtrAddr,
+			container.isDwarfDebugFrame()
+					? AbstractIntegerDataType.getUnsignedFixedLenDataType(lenInfo.intSize())
+					: UInt32TDataType.dataType,
+			container.isDwarfDebugFrame() ? lenInfo.intSize() : 4/*sizeof(int32)*/, cieAddr);
 
-		DataType locType = new DWordDataType();
-		int locTypeSize = locType.getLength();
+		cie = container.get(cieAddr, Cie.class);
+		if (cie == null) {
+			throw new IOException(
+				"Unable to retrive CIE %s from FDE at %s".formatted(cieAddr, address));
+		}
 
-		createAndCommentData(program, addr, locType, comment, CommentType.EOL);
+		pcBeginVal =
+			container.decodeAddress(address.add(br.getPointerIndex()), cie.getFDEEncoding());
+		br.setPointerIndex(br.getPointerIndex() + pcBeginVal.valueLength());
+		// if pcBeginAddr == 0 or 0xffffff... == tombstoned record(??)
 
-		intPtr = (int) GccAnalysisUtils.readDWord(program, addr);
-
-		Address cieAddr = Address.NO_ADDRESS;
-
-		if (isInDebugFrame(addr)) {
-
-			if (intPtr == -1) {
-				throw new ExceptionHandlerFrameException(
-					"Invalid CIE Reference Pointer (0x" + Integer.toHexString(intPtr) + ")");
-			}
-			cieAddr = addr.getNewAddress(intPtr); // absolute ref
-
+		Address pcRangeValAddr = address.add(br.getPointerIndex());
+		if (isDebugFrame) {
+			int ptrSize = cie.getPointerSize(program);
+			// hand make a DecodeValue instance to simplify later logic 
+			pcRangeVal =
+				new DecodedValue(pcRangeValAddr,
+					AbstractIntegerDataType.getUnsignedFixedLenDataType(ptrSize),
+					ptrSize, br.readNextUnsignedValue(ptrSize));
 		}
 		else {
-			if (intPtr == 0) {
-				throw new ExceptionHandlerFrameException(
-					"Invalid CIE Reference Pointer (0x" + Integer.toHexString(intPtr) + ")");
+			pcRangeVal = container.decodeLong(pcRangeValAddr, cie.getFDEEncoding());
+			// TODO: force FDE Decoder instance to unsigned even if 'R' dwencmode is signed????
+			br.skip(pcRangeVal.valueLength());
+		}
+		// ifpcRange == 0, tombstoned record
+
+		pcEndAddr = pcRangeVal.asLong() > 0
+				? pcBeginVal.asAddress().add(pcRangeVal.asLong() - 1)
+				: pcBeginVal.asAddress();
+
+		AddressRange addrRange = new AddressRangeImpl(pcBeginVal.asAddress(), pcEndAddr);
+		newRegion.setIPRange(addrRange);
+
+		if ((!isDebugFrame || cie.getVersion() >= 4) && cie.isValidAugmentationString()) {
+
+			augDataLen = br.readNext(LEB128Info::unsigned);
+
+			if (!br.hasNext(augDataLen.asUInt32())) {
+				throw new IOException();
 			}
-			cieAddr = addr.subtract(intPtr); // relative ref
-		}
 
-		cie = cieSource.getCie(cieAddr);
+			if (augDataLen.asLong() > 0) {
+				Address augDataAddr = address.add(br.getPointerIndex());
+				DecodedValue augPtrValue =
+					container.decodeAddress(augDataAddr, cie.getLSDAEncoding());
 
-		curSize += locTypeSize;
-
-		program.getReferenceManager()
-				.addMemoryReference(addr, cieAddr, RefType.DATA, SourceType.ANALYSIS, 0);
-
-		return addr.add(locTypeSize);
-	}
-
-	private boolean isInDebugFrame(Address addr) {
-		Memory memory = program.getMemory();
-		MemoryBlock block = memory.getBlock(addr);
-		return DebugFrameSection.DEBUG_FRAME_BLOCK_NAME.equals(block.getName());
-	}
-
-	/**
-	 * Creates the PcBegin field at the specified Address.
-	 * 
-	 * @param addr Address at which the PcBegin field should be created.
-	 * @param region the region descriptor for this FDE
-	 * @return Address immediately following the PcBegin field.
-	 * @throws ExceptionHandlerFrameException if there is an error creating the information.
-	 */
-	private Address createPcBegin(Address addr, RegionDescriptor region)
-			throws MemoryAccessException, ExceptionHandlerFrameException {
-
-		/* 
-		 * If the bytes at the current address are undefined, 
-		 * then create the address pointer
-		 */
-		String comment = "(FDE) PcBegin";
-
-		DwarfDecodeContext ctx =
-			new DwarfDecodeContext(program, addr, region.getEHMemoryBlock().getStart());
-
-		pcBeginAddr = cie.getFDEDecoder().decodeAddress(ctx);
-		int encodedLen = ctx.getEncodedLength();
-
-		DataType encodedDt = cie.getFDEDecoder().getDataType(program);
-
-		createAndCommentData(program, addr, encodedDt, comment, CommentType.EOL);
-		if (pcBeginAddr.getOffset() != 0x0) {
-			program.getReferenceManager()
-					.addMemoryReference(addr, pcBeginAddr, RefType.DATA, SourceType.ANALYSIS, 0);
-		}
-
-		curSize += encodedLen;
-		return addr.add(encodedLen);
-	}
-
-	/**
-	 * Creates the PcRange field at the specified Address.
-	 * 
-	 * @param addr Address at which the PcRange field should be created.
-	 * @return Address immediately following the PcRange field
-	 * or null if next address would be out of bounds.
-	 * @throws ExceptionHandlerFrameException if there is an error creating the information.
-	 * @throws MemoryAccessException if the required memory can't be read
-	 */
-	private Address createPcRange(Address addr)
-			throws ExceptionHandlerFrameException, MemoryAccessException {
-
-		/* 
-		 * Create a new pcRange field at the specified address 
-		 * and sets an appropriate comment for the new structure.
-		 */
-		String comment = "(FDE) PcRange";
-
-		DataType dataType = getAddressSizeDataType();
-		byte[] range = new byte[dataType.getLength()];
-		GccAnalysisUtils.readBytes(program, addr, range);
-		DataConverter converter = DataConverter.getInstance(program.getMemory().isBigEndian());
-		intPcRange = (int) converter.getSignedValue(range, range.length);
-
-		if (intPcRange < 0) {
-			return null;
-		}
-
-		if (intPcRange == 0) {
-			intPcRange = 1;
-		}
-		pcEndAddr = pcBeginAddr.add(intPcRange - 1);
-
-		if (dataType.getLength() == 8) {
-			// While this is 64-bit system, this length may be encoded as a 32-bit value, 
-			// arguing a length needn't use all 8 bytes. If it *is* encoded in 8 bytes, the 
-			// top 32-bits will be zero; if it is *not* encoded in 8 and instead 4, the top 32-bits
-			// will be non-zero as they're part of the call frame instructions that follow.
-
-			// this dimension can be encoded in less than 8 bytes.
-			// ReadElf reads *a byte* for this value
-			int next = (int) GccAnalysisUtils.readDWord(program, addr.add(4));
-			if (next != 0) {
-				dataType = DWordDataType.dataType;
+				if (cie.hasLDSAAugmentation()) {
+					lsdaPtr = augPtrValue;
+					newRegion.setLSDAAddress(lsdaPtr.asAddress());
+				}
+				else if (program.getMemory().contains(augPtrValue.asAddress())) {
+					augDataExPtr = augPtrValue;
+				}
 			}
+
+			//byte[] augData = br.readNextByteArray(augDataLen.asUInt32());
+			br.setPointerIndex(br.getPointerIndex() + augDataLen.asLong());
+		}
+		if (br.hasNext()) {
+			initialInstructionCount = (int) (expectedLen - br.getPointerIndex());
+			//byte[] initialInstructions = br.readNextByteArray(initialInstructionCount);
 		}
 
-		int dtLength = dataType.getLength();
-		createAndCommentData(program, addr, dataType, comment, CommentType.EOL);
-
-		curSize += dtLength;
-
-		try {
-			Address nextAddr = addr.add(dtLength);
-			return nextAddr;
-		}
-		catch (AddressOutOfBoundsException e) {
-			// At the end of the block so return null.
-			return null;
-		}
+		newRegion.setFrameDescriptorEntry(this);
+		region = newRegion;
 	}
 
-	/**
-	 * Creates the Augmentation Data Length field at the specified Address.
-	 * 
-	 * @param addr Address at which the Augmentation Data length should be created.
-	 * @return Address immediately following the Augmentation Data length field.
-	 * @throws MemoryAccessException if the required memory can't be read
-	 */
-	private Address createAugmentationDataLength(Address addr) throws MemoryAccessException {
-
-		/* 
-		 * Create a new Augmentation Data Length field at the specified address 
-		 * and sets an appropriate comment for the new structure.
-		 */
-		String comment = "(FDE) Augmentation Data Length";
-
-		LEB128Info uleb128 = GccAnalysisUtils.readULEB128Info(program, addr);
-
-		intAugmentationDataLength = (int) uleb128.asLong();
-
-		createAndCommentData(program, addr, UnsignedLeb128DataType.dataType, comment,
-			CommentType.EOL);
-
-		curSize += uleb128.getLength();
-
-		return addr.add(uleb128.getLength());
+	public RegionDescriptor getRegion() {
+		return region;
 	}
 
-	/**
-	 * Creates the Augmentation Data at the specified Address.
-	 * 
-	 * @param addr Address at which the Augmentation Data should be created.
-	 * @return Address immediately following the Augmentation Data field.
-	 * @throws MemoryAccessException if the required memory can't be read
-	 */
-	private Address createAugmentationData(Address addr) throws MemoryAccessException {
-		/* 
-		 * Create a new Augmentation Data field at the specified address 
-		 * and sets an appropriate comment for the new structure.
-		 */
-		SetCommentCmd.createComment(program, addr, "(FDE) Augmentation Data", CommentType.EOL);
+	@Override
+	public void markup(FrameRecordContainer container, TaskMonitor monitor)
+			throws CodeUnitInsertionException, IOException {
+		Program program = container.getProgram();
+		SymbolTable symTable = program.getSymbolTable();
+		ReferenceManager refMgr = program.getReferenceManager();
 
-		this.augmentationData = new byte[intAugmentationDataLength];
-		program.getMemory().getBytes(addr, augmentationData);
-		curSize += intAugmentationDataLength;
+		DataType dt = lenInfo.length() == 0
+				? lenInfo.getDataType(FrameRecordContainer.GCC_CP)
+				: getStructure(container);
+		DataUtilities.createData(program, address, dt, -1, ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
 
-		return addr.add(intAugmentationDataLength);
-	}
-
-	/**
-	 * Creates the Call Frame Instructions at the specified Address.
-	 * 
-	 * @param addr Address at which the Call Frame Instructions should be created.
-	 * @return Address immediately following the Call Frame Instructions.
-	 * @throws MemoryAccessException if the required memory can't be read
-	 */
-	private Address createCallFrameInstructions(Address addr) throws MemoryAccessException {
-		// Create initial instructions array with remaining bytes.
-		int instructionLength = intLength - curSize;
-		ArrayDataType adt = new ArrayDataType(ByteDataType.dataType, instructionLength, BYTE_LEN);
-		try {
-			program.getListing().createData(addr, adt, adt.getLength());
-		}
-		catch (CodeUnitInsertionException e) {
-			CreateDataCmd dataCmd = new CreateDataCmd(addr, adt);
-			dataCmd.applyTo(program);
+		if (isEndOfFrame()) {
+			DWARFUtil.appendComment(program, address, CommentType.EOL, "", "End of Frame", "\n");
+			return;
 		}
 
-		SetCommentCmd.createComment(program, addr, "(FDE) Call Frame Instructions",
-			CommentType.EOL);
-
-		callFrameInstructions = new byte[instructionLength];
-		program.getMemory().getBytes(addr, callFrameInstructions);
-
-		// *** The following commented out code is for debugging purposes. ***
-//		DwarfCallFrameOpcodeParser parser =
-//			new DwarfCallFrameOpcodeParser(program, addr, instructionLength);
-//		parser.parse();
-
-		curSize += instructionLength;
-
-		try {
-			return addr.add(instructionLength);
-		}
-		catch (AddressOutOfBoundsException aoobe) {
-			// if the instructions end *exactly* on the boundary, we'll end up
-			// here..
-			return addr.add(instructionLength - 1);
-		}
-	}
-
-	/**
-	 * Creates a Frame Description Entry (FDE) at the address
-	 * specified.
-	 * <br>Note: This method must get called before any of the "get..." methods.
-	 * 
-	 * @param fdeBaseAddress Address where the FDE should be created.
-	 * @return a region descriptor which holds information about this FDE. Otherwise, null.
-	 * @throws MemoryAccessException if memory for the FDE or its associated data can't be accessed
-	 * @throws ExceptionHandlerFrameException if there is an error creating the FDE information.
-	 */
-	public RegionDescriptor create(Address fdeBaseAddress)
-			throws MemoryAccessException, ExceptionHandlerFrameException {
-
-		if (fdeBaseAddress == null || monitor.isCancelled()) {
-			return null;
-		}
-
-		Address addr = fdeBaseAddress;
-		baseAddress = fdeBaseAddress;
-		MemoryBlock ehblock = program.getMemory().getBlock(addr);
-		RegionDescriptor region = new RegionDescriptor(ehblock);
-
-		// See if processing should stop due to the current length field == 0
-		if (program.getMemory().getInt(addr) == 0) {
-			markEndOfFrame(addr);
-			endOfFrame = true;
-			return null;
-		}
-
-		// Begin creating the fields that compose the FDE.
-		addr = createFdeLength(addr);
-		addr = createExtendedLength(addr);
-		addr = createCiePointer(addr);
-		addr = createPcBegin(addr, region);
-		addr = createPcRange(addr); // This can return null.
-
-		AddressRange addrRange = new AddressRangeImpl(pcBeginAddr, pcEndAddr);
-
-		region.setIPRange(addrRange);
+		FrameSectionAnalyzer.labelAddress("fde", program, address);
 
 		try {
 			/* pcBeginAddr is not necessarily a function start, but it is code */
 			/* schedule disassembly if there is not already a function defined there */
-			if (program.getListing().getFunctionAt(pcBeginAddr) == null) {
+			if (program.getMemory().getExecuteSet().contains(pcBeginVal.asAddress()) &&
+				program.getListing().getFunctionContaining(pcBeginVal.asAddress()) == null) {
 				AutoAnalysisManager analysisMgr = AutoAnalysisManager.getAnalysisManager(program);
-				analysisMgr.disassemble(new AddressSet(pcBeginAddr));
+				analysisMgr.disassemble(new AddressSet(pcBeginVal.asAddress()));
 			}
 		}
 		catch (AddressOutOfBoundsException e) {
-			throw new ExceptionHandlerFrameException(
-				e.getMessage() + ": " + pcBeginAddr.toString() + " + " + intPcRange);
+			throw new IOException("Error disassembling function containing exception range: %s + %d"
+					.formatted(pcBeginVal.asAddress(), pcRangeVal.asLong()),
+				e);
 		}
 
-		// If some FDE data remains, then it is the augmentation fields or call frame instructions.
-		if (curSize < intLength) {
+		refMgr.addMemoryReference(cieAddrVal.valueAddress(), cieAddrVal.asAddress(), RefType.DATA,
+			SourceType.ANALYSIS, 0);
 
-			// Get the Augmentation String from the CIE
-			cieAugmentationString = cie.getAugmentationString();
+		if (pcBeginVal.asAddress().getOffset() != 0x0) {
+			refMgr.addMemoryReference(pcBeginVal.valueAddress(), pcBeginVal.asAddress(),
+				RefType.DATA, SourceType.ANALYSIS, 0);
+		}
 
-			addr = createAugmentationFields(addr); // If addr is originally null, it remains null.
+		if (lsdaPtr != null) {
+			refMgr.addMemoryReference(lsdaPtr.valueAddress(), lsdaPtr.asAddress(), RefType.DATA,
+				SourceType.ANALYSIS, 0);
+			if (!program.getMemory().getAllInitializedAddressSet().contains(lsdaPtr.asAddress())) {
 
-			/*
-			 * Add call frame instructions and possible padding
-			 */
-			if (!hasExtLength) {
-				if (addr != null && curSize < intLength) {
-					// Create the call frame instructions w/ the remaining bytes.
-					addr = createCallFrameInstructions(addr);
-				}
+				String errorMessage =
+					"Can't create LSDA data @ %s. The address is not in the program's initialized memory!  CIE @ %s, FDE @ %s"
+							.formatted(lsdaPtr.asAddress(), cie.getAddress(), address);
+
+				// Log error.
+				Msg.error(this, errorMessage);
+
+				// Add error bookmark.
+				BookmarkManager bookmarkManager = program.getBookmarkManager();
+				bookmarkManager.setBookmark(lsdaPtr.valueAddress(), BookmarkType.ERROR,
+					"Exception Handling Data", errorMessage);
 			}
 			else {
-				throw new ExceptionHandlerFrameException(
-					"ExtLength is not completely implemented.");
-			}
-		}
-
-		createFdeLabel(fdeBaseAddress);
-
-		region.setFrameDescriptorEntry(this);
-
-		createAugmentationInfo(ehblock, region);
-
-		nextAddress = addr; // This could be null.
-		return region;
-	}
-
-	private void markEndOfFrame(Address addr) {
-		createAndCommentData(program, addr, dwordDT, "End of Frame", CommentType.EOL);
-		SetCommentCmd commentCmd = new SetCommentCmd(addr, CommentType.PLATE, "END OF FRAME");
-		commentCmd.applyTo(program);
-	}
-
-	private Address createExtendedLength(Address addr) {
-		/*
-		 * If length == 0xfffffff, then next 8-bytes indicate the length of the CIE
-		 * structure. (Not including the "Length" field itself)
-		 * TODO - figure out if we need to set the length for this.
-		 */
-		if (intLength == -1) {
-			hasExtLength = true;
-			String comment = "(FDE) Extended Length";
-			createAndCommentData(program, addr, new QWordDataType(), comment, CommentType.EOL);
-			// prog.getMemory().getBytes(addr, extLength);
-			addr = addr.add(QWORD_LEN);
-			curSize += QWORD_LEN;
-		}
-		return addr;
-	}
-
-	private Address createAugmentationFields(Address addr) throws MemoryAccessException {
-		augmentationDataAddr = null;
-
-		/*
-		 * If the first character is a 'z', Augmentation Data is included.
-		 */
-		if (addr != null && cieAugmentationString != null && cieAugmentationString.length() > 0 &&
-			cieAugmentationString.charAt(0) == 'z') {
-
-			// Create the Augmentation Data Length & Augmentation Data fields
-			addr = createAugmentationDataLength(addr);
-			augmentationDataAddr = addr;
-			addr = createAugmentationData(addr);
-
-		}
-		return addr;
-	}
-
-	private void createFdeLabel(Address fdeBase) {
-		try {
-			String fdeName = "fde_" + fdeBase.toString();
-			Symbol fdeSym = program.getSymbolTable().getPrimarySymbol(fdeBase);
-			if (fdeSym == null) {
-				fdeSym =
-					program.getSymbolTable().createLabel(fdeBase, fdeName, SourceType.ANALYSIS);
-			}
-			else {
-				fdeSym.setName(fdeName, SourceType.ANALYSIS);
-			}
-		}
-		catch (Exception e) {
-			Msg.info(this, "Unable to label FDE -- " + e.getMessage());
-			/* ignored */
-		}
-	}
-
-	private void createAugmentationInfo(MemoryBlock ehblock, RegionDescriptor region)
-			throws MemoryAccessException {
-
-		if (augmentationDataAddr != null && intAugmentationDataLength != 0) {
-
-			if (cieAugmentationString.indexOf('L') > 1) {
-				createLsda(ehblock, region);
-			}
-			else {
-
-				DwarfEHDecoder decoder = cie.getLSDADecoder();
-
-				DwarfDecodeContext ctx = new DwarfDecodeContext(program, augmentationDataAddr,
-					region.getEHMemoryBlock().getStart());
-
-				Address potentialAugmentationDataExAddr = decoder.decodeAddress(ctx);
-
-				if (program.getMemory().contains(potentialAugmentationDataExAddr)) {
-					augmentationDataExAddr = potentialAugmentationDataExAddr;
-
-					createData(program, augmentationDataAddr, DWordDataType.dataType);
-
-					program.getReferenceManager()
-							.addMemoryReference(augmentationDataAddr, augmentationDataExAddr,
-								RefType.DATA, SourceType.ANALYSIS, 0);
-
-					try {
-
-						String label = "eh_augmentation_" + pcBeginAddr + ".." + pcEndAddr + "_" +
-							augmentationDataExAddr;
-
-						program.getSymbolTable()
-								.createLabel(augmentationDataExAddr, label, SourceType.ANALYSIS);
-					}
-					catch (InvalidInputException e) {
-						// ignored
-					}
+				try {
+					LSDATable table = new LSDATable(monitor, program);
+					table.create(lsdaPtr.asAddress(), region);
 				}
-				else {
-					CreateArrayCmd arrayCmd = new CreateArrayCmd(augmentationDataAddr,
-						intAugmentationDataLength, new ByteDataType(), BYTE_LEN);
-					arrayCmd.applyTo(program);
+				catch (Exception e) {
+					Msg.error(this,
+						"Error creating LSDA @ " + lsdaPtr.asAddress() + "  " + e.getMessage(), e);
 				}
 			}
-
 		}
+
+		if (augDataExPtr != null) {
+			refMgr.addMemoryReference(augDataExPtr.valueAddress(), augDataExPtr.asAddress(),
+				RefType.DATA, SourceType.ANALYSIS, 0);
+
+			try {
+				String label = "eh_augmentation_" + pcBeginVal.asAddress() + ".." + pcEndAddr +
+					"_" + augDataExPtr.asAddress();
+
+				symTable.createLabel(augDataExPtr.asAddress(), label, SourceType.ANALYSIS);
+			}
+			catch (InvalidInputException e) {
+				// ignored
+			}
+		}
+
 	}
 
-	private void createLsda(MemoryBlock ehblock, RegionDescriptor region)
-			throws MemoryAccessException {
+	public Structure getStructure(FrameRecordContainer container) {
+		// build a suffix string that will uniquely identify the contents of this CIE struct
+		// so that it won't conflict with another CIE struct that has differently sized or
+		// present fields.
+		String nameSuffix = "";
 
-		DwarfDecodeContext lsdaDecodeContext =
-			new DwarfDecodeContext(program, augmentationDataAddr, ehblock);
+		Structure struct = new StructureDataType(FrameRecordContainer.GCC_CP, "FDE", 0);
+		struct.setPackingEnabled(true);
+		struct.setExplicitPackingValue(1);
 
-		DwarfEHDecoder lsdaDecoder = DwarfDecoderFactory.getDecoder(cie.getLSDAEncoding());
-		Address lsdaAddr = lsdaDecoder.decodeAddress(lsdaDecodeContext);
+		struct.add(lenInfo.getDataType(struct.getCategoryPath()), "length", "(FDE) Length");
+		nameSuffix += "_len" + lenInfo.lenLength();
 
-		region.setLSDAAddress(lsdaAddr);
+		struct.add(cieAddrVal.dataType(), cieAddrVal.valueLength(), "cie_ptr",
+			"(FDE) CIE Reference Pointer");
+		struct.add(pcBeginVal.dataType(), pcBeginVal.valueLength(), "pcBegin", "(FDE) PcBegin");
+		struct.add(pcRangeVal.dataType(), pcRangeVal.valueLength(), "pcRange", "(FDE) PcRange");
 
-		String lsdaComment = "(FDE Augmentation Data) LSDA Data Pointer";
-		createAndCommentData(program, augmentationDataAddr, lsdaDecoder.getDataType(program),
-			lsdaComment, CommentType.EOL);
+		if (augDataLen != null) {
+			int remainingAugData = (int) augDataLen.asLong();
+			struct.add(UnsignedLeb128DataType.dataType, augDataLen.getLength(),
+				"augmentation_data_length", "(FDE) Augmentation Data Length");
+			nameSuffix += "_auglen" + augDataLen.getLength();
 
-		if (augmentationDataAddr.equals(lsdaAddr)) {
-			// decoded a reference that returned here -- a null reference
-			return;
+			if (augDataLen.asLong() > 0) {
+				nameSuffix += "_aug" + augDataLen.asLong();
+				if (cie.hasLDSAAugmentation() && lsdaPtr != null) {
+					struct.add(lsdaPtr.dataType(), lsdaPtr.valueLength(), "lsda_addr",
+						"(FDE Augmentation Data) LSDA Data Pointer");
+					remainingAugData -= lsdaPtr.valueLength();
+					nameSuffix += "_lsda" + lsdaPtr.valueLength(); // TODO: won't uniqify leb128 dt's
+				}
+				else if (augDataExPtr != null) {
+					struct.add(augDataExPtr.dataType(), augDataExPtr.valueLength(),
+						"augdataex_addr", "(FDE Augmentation Data) Ex Data Pointer");
+					remainingAugData -= augDataExPtr.valueLength();
+					nameSuffix += "_augdataex" + augDataExPtr.valueLength(); // TODO: won't uniqify leb128 dt's
+				}
+			}
+			if (remainingAugData > 0) {
+				struct.add(new ArrayDataType(UInt8TDataType.dataType, remainingAugData),
+					"augmentation_data_extra", null);
+			}
+		}
+		if (initialInstructionCount > 0) {
+			struct.add(new ArrayDataType(UInt8TDataType.dataType, initialInstructionCount),
+				"initial_instructions", "(FDE) Call Frame Instructions");
+			nameSuffix += "_init" + initialInstructionCount;
 		}
 
-		program.getReferenceManager()
-				.addMemoryReference(augmentationDataAddr, lsdaAddr, RefType.DATA,
-					SourceType.ANALYSIS, 0);
-
-		if (!program.getMemory().getAllInitializedAddressSet().contains(lsdaAddr)) {
-
-			String errorMessage = "Can't create LSDA data @ " + lsdaAddr +
-				". The address is not in the program's initialized memory!  CIE @ " +
-				cie.getAddress() + " FDE @ " + baseAddress;
-
-			// Log error.
-			Msg.error(this, errorMessage);
-
-			// Add error bookmark.
-			BookmarkManager bookmarkManager = program.getBookmarkManager();
-			bookmarkManager.setBookmark(augmentationDataAddr, BookmarkType.ERROR,
-				"Exception Handling Data", errorMessage);
-
-			return;
+		if (cie.isValidAugmentationString()) {
+			nameSuffix +=
+				"_" + SymbolUtilities.replaceInvalidChars(cie.getAugmentationString(), true);
 		}
 
 		try {
-			LSDATable table = new LSDATable(monitor, program);
-			table.create(lsdaAddr, region);
+			String finalStructName = struct.getName() + nameSuffix;
+			struct.setName(finalStructName);
 		}
-		catch (Exception e) {
-			Msg.error(this, "Error creating LSDA @ " + lsdaAddr + "  " + e.getMessage(), e);
+		catch (InvalidNameException | DuplicateNameException e) {
+			// shouldn't happen
 		}
+
+		return struct;
 	}
 
 	/**
-	 * Gets the next address in memory after this FDE record.
-	 * 
-	 * @return the next address after this FDE or null if at the end of the section
+	 * {@return boolean true if this record was left behind but contains no data} 
 	 */
-	public Address getNextAddress() {
-		return nextAddress;
+	public boolean isTombstoned() {
+		return (pcBeginVal == null || pcBeginVal.asAddress().getOffset() == 0 ||
+			pcBeginVal.asAddress().getOffset() == FrameRecordContainer.getDwarfFFs(lenInfo)) ||
+			(pcRangeVal != null && pcRangeVal.asLong() == 0);
 	}
 
 	/**
@@ -687,34 +403,7 @@ public class FrameDescriptionEntry extends GccAnalysisClass {
 	 * @return true if we are at end of frame due to encountering a zero length record.
 	 */
 	public boolean isEndOfFrame() {
-		return endOfFrame;
-	}
-
-	/**
-	 * Get the address range that contains the program instructions.
-	 * 
-	 * @return the address range
-	 */
-	public AddressRange getProtectionRange() {
-		return new AddressRangeImpl(pcBeginAddr, pcEndAddr);
-	}
-
-	/**
-	 * Get the address of the augmentation data in this FDE record.
-	 * 
-	 * @return the augmentation data field's address
-	 */
-	public Address getAugmentationDataAddress() {
-		return augmentationDataAddr;
-	}
-
-	/**
-	 * Gets the bytes which specify the FDE field that refers to the augmentation data.
-	 * 
-	 * @return the FDE record's augmentation data.
-	 */
-	public byte[] getAugmentationData() {
-		return augmentationData;
+		return lenInfo == null || lenInfo.length() == 0;
 	}
 
 	/**
@@ -723,48 +412,7 @@ public class FrameDescriptionEntry extends GccAnalysisClass {
 	 * @return the address of the call frame augmentation data
 	 */
 	public Address getAugmentationExDataAddress() {
-		return augmentationDataExAddr;
-	}
-
-	/**
-	 * Sets the value this region descriptor maintains to indicate the length of the 
-	 * augmentation data.
-	 * 
-	 * @param len number of bytes that compose the augmentation data
-	 * @return the length of the augmentation data or -1 if it has already been set.
-	 */
-	public int setAugmentationDataExLength(int len) {
-		if (intAugmentationDataExLength > 0) {
-			return -1;
-		}
-		intAugmentationDataExLength = len;
-
-		try {
-			updateAugmentationDataEx();
-		}
-		catch (MemoryAccessException mae) {
-			// ignored
-		}
-
-		return len;
-	}
-
-	private void updateAugmentationDataEx() throws MemoryAccessException {
-		augmentationDataEx = new byte[intAugmentationDataExLength];
-
-		program.getMemory().getBytes(getAugmentationExDataAddress(), augmentationDataEx);
-	}
-
-	/**
-	 * Gets the call frame augmentation data that indicates how registers are saved and restored.
-	 * 
-	 * @return the augmentation data
-	 */
-	public byte[] getAugmentationExData() {
-		if (augmentationDataEx == null) {
-			return new byte[0];
-		}
-		return augmentationDataEx;
+		return augDataExPtr != null ? augDataExPtr.asAddress() : null;
 	}
 
 }

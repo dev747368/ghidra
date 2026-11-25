@@ -15,22 +15,24 @@
  */
 package ghidra.app.plugin.exceptionhandlers.gcc.structures.ehFrame;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.io.IOException;
 
-import ghidra.app.cmd.comments.SetCommentCmd;
-import ghidra.app.cmd.data.CreateArrayCmd;
-import ghidra.app.plugin.exceptionhandlers.gcc.*;
+import ghidra.app.plugin.exceptionhandlers.gcc.DwarfDecoderFactory;
+import ghidra.app.plugin.exceptionhandlers.gcc.DwarfEHDecoder;
 import ghidra.app.plugin.exceptionhandlers.gcc.datatype.DwarfEncodingModeDataType;
-import ghidra.app.util.bin.LEB128Info;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.*;
+import ghidra.app.util.bin.*;
+import ghidra.app.util.bin.format.dwarf.DWARFLengthValue;
 import ghidra.program.model.address.Address;
-import ghidra.program.model.address.AddressOutOfBoundsException;
 import ghidra.program.model.data.*;
-import ghidra.program.model.listing.*;
+import ghidra.program.model.data.DataUtilities.ClearDataMode;
+import ghidra.program.model.listing.Program;
 import ghidra.program.model.mem.MemoryAccessException;
-import ghidra.program.model.symbol.RefType;
-import ghidra.program.model.symbol.SourceType;
+import ghidra.program.model.symbol.*;
+import ghidra.program.model.util.CodeUnitInsertionException;
+import ghidra.util.InvalidNameException;
 import ghidra.util.Msg;
+import ghidra.util.exception.DuplicateNameException;
 import ghidra.util.task.TaskMonitor;
 
 /**
@@ -41,639 +43,298 @@ import ghidra.util.task.TaskMonitor;
  * <p>
  * The structures modeled here are described in detail in the C++ ABI.
  */
-public class Cie extends GccAnalysisClass {
+public class Cie implements FrameRecordContainer.Element {
+	private Address address;
 
-	/* Class Constants */
-	private static final int DWORD_LEN = new DWordDataType().getLength();
-	private static final int QWORD_LEN = new QWordDataType().getLength();
-	private static final int BYTE_LEN = new ByteDataType().getLength();
-
-	/* Class Members */
-	private final boolean isInDebugFrame;
-
-	private boolean endOfFrame = false;
-	private byte[] enc_length;
-	private int intLength;
-	private byte[] enc_extLength;
-	private boolean hasExtLength;
-	private byte[] enc_cieId;
-	private int cieId;
-	private byte version;
-	private String augmentationString;
+	private DWARFLengthValue lenInfo;
+	private long cieId;
+	private int version;
+	private int strLen;
+	private String augString;
+	private int ptrSize;
 	private int segmentSize;
 	private int codeAlignFactor;
-	private int dataAlignFactor;
+
+	private int fdeEncoding;
+	private int lsdaEncoding;
+
+	private LEB128Info codeAlignFactorInfo;
+	private LEB128Info dataAlignFactorInfo;
+
+	private LEB128Info augDataLenInfo;
+
 	private int returnAddrRegister;
-	private int augmentationDataLength;
-	private byte[] augmentationData;
-	private byte[] initialInstructions;
-	private int curSize;
+	private LEB128Info returnAddrRegInfo;
 
-	private Address baseAddress;
-	private Address nextAddress;
+	private DecodedValue personalityFunc;
 
-	private int fdeEncoding = 0x0;
-	private int lsdaEncoding = 0x0;
-
-	private int personalityFuncAddrEncoding = 0x0;
-	private Address personalityFuncAddr = null;
 	private int initialInstructionCount;
+	private byte[] initialInstructions;
+
 
 	/**
-	 * Creates a common information entry object that is not in the debug frame section.
-	 * <p>Note: The <code>create(Address)</code> method must be called after constructing a 
-	 * <code>Cie</code> to associate it with an address before any of its "process..." methods are called.
+	 * Creates a Common Information Entry object.
 	 * 
-	 * @param monitor task monitor to see if the user has cancelled analysis.
-	 * @param program the program containing the CIE.
+	 * @param address addr of CIE struct
 	 */
-	public Cie(TaskMonitor monitor, Program program) {
-		this(monitor, program, false);
+	public Cie(Address address) {
+		this.address = address;
 	}
 
-	/**
-	 * Creates a common information entry object.
-	 * <p>Note: The <code>create(Address)</code> method must be called after constructing a 
-	 * <code>Cie</code> to associate it with an address before any of its "process..." methods are called.
-	 * 
-	 * @param monitor task monitor to see if the user has cancelled analysis.
-	 * @param program the program containing the CIE.
-	 * @param isInDebugFrame true if this CIE is in the debug frame section
-	 */
-	public Cie(TaskMonitor monitor, Program program, boolean isInDebugFrame) {
-		super(monitor, program);
-		this.isInDebugFrame = isInDebugFrame;
-		enc_length = new byte[4]; // 4-byte unsigned value
-		enc_extLength = new byte[8]; // 8-byte unsigned value
-		hasExtLength = false;
-		enc_cieId = new byte[4]; // 4-byte unsigned value
-		curSize = 0;
-		super.init(program);
+	@Override
+	public Address getAddress() {
+		return address;
 	}
 
-	/**
-	 * Determines if this CIE is in the debug frame section.
-	 * 
-	 * @return true if in the debug frame section.
-	 */
-	public boolean isInDebugFrame() {
-		return isInDebugFrame;
+
+	@Override
+	public Address getNextAddress() {
+		return lenInfo != null ? address.add(lenInfo.length() + lenInfo.lenLength()) : null;
 	}
 
-	/**
-	 * Creates the CIE Length field at the specified location.
-	 * 
-	 * @param addr Address at which the CIE Length field should be created.
-	 * @return Address immediately following the CIE length field.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processCieLength(Address addr) throws MemoryAccessException {
+	@Override
+	public void read(FrameRecordContainer container) throws IOException, MemoryAccessException {
 
-		/*
-		 * Create a new CIE Length field at the specified address and sets an
-		 * appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) Length";
-		createAndCommentData(program, addr, dwordDT, comment, CommentType.EOL);
-		program.getMemory().getBytes(addr, enc_length);
-		curSize += DWORD_LEN;
+		Program program = container.getProgram();
 
-		/*
-		 * Calculate the integer values for the length field This is done
-		 * because many of the comparisons use int values.
-		 */
-		intLength = getIntegerLength();
+		BinaryReader br = new BinaryReader(new MemoryByteProvider(program.getMemory(), address),
+			!program.getMemory().isBigEndian());
 
-		return addr.add(DWORD_LEN);
-	}
+		lenInfo = DWARFLengthValue.read(br);
 
-	/**
-	 * Creates the CIE ID field at the specified Address.
-	 * 
-	 * @param addr Address at which the CIE ID field should be created.
-	 * @return Address immediately following the CIE ID field.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processCieId(Address addr) throws MemoryAccessException {
-
-		/*
-		 * Create a new CIE ID field at the specified address and sets an
-		 * appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) ID";
-		createAndCommentData(program, addr, dwordDT, comment, CommentType.EOL);
-
-		program.getMemory().getBytes(addr, enc_cieId);
-		cieId = (int) GccAnalysisUtils.readDWord(program, addr);
-		curSize = +DWORD_LEN;
-
-		return addr.add(DWORD_LEN);
-	}
-
-	/**
-	 * Creates the CIE Version field at the specified location.
-	 * 
-	 * @param addr Address at which the CIE version field should be created.
-	 * @return Address immediately following the CIE version field.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processVersion(Address addr) throws MemoryAccessException {
-
-		/*
-		 * Create a new CIE Version field at the specified address and sets an
-		 * appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) Version";
-		createAndCommentData(program, addr, new ByteDataType(), comment, CommentType.EOL);
-		version = GccAnalysisUtils.readByte(program, addr);
-		curSize += BYTE_LEN;
-
-		return addr.add(BYTE_LEN);
-	}
-
-	/**
-	 * Creates the CIE Augmentation String. This is a
-	 * case-sensitive, NUL terminated string that identifies the augmentation
-	 * to the CIE or to the FDEs associated with this CIE. A zero length string
-	 * indicates that no augmentation data is present.
-	 * 
-	 * @param addr Address at which the Augmentation String should be created.
-	 * @return Address immediately following the Augmentation String.
-	 * @throws ExceptionHandlerFrameException if the augmentation string couldn't be created.
-	 */
-	private Address processAugmentationString(Address addr) throws ExceptionHandlerFrameException {
-
-		/*
-		 * Create a new CIE Augmentation String field at the specified address
-		 * and sets an appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) Augmentation String";
-		createAndCommentData(program, addr, new StringDataType(), comment, CommentType.EOL);
-		Data dataAt = program.getListing().getDataAt(addr);
-		if (dataAt == null) {
-			throw new ExceptionHandlerFrameException(
-				"Couldn't process augmentation string @ " + addr + ".");
-		}
-		augmentationString = (String) dataAt.getValue();
-		curSize += augmentationString.length() + 1; // Add 1 for the NUL byte
-													// '\0'
-
-		return addr.add(augmentationString.length() + 1);
-	}
-
-	/**
-	 * Creates the CIE Pointer Size field at the specified location
-	 * (CIE version 4+).
-	 * 
-	 * @param addr Address at which the CIE pointer size field should be created.
-	 * @return Address immediately following the CIE pointer size field.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processPointerSize(Address addr) throws MemoryAccessException {
-
-		/*
-		 * Create a new CIE Pointer Size field at the specified address and sets an
-		 * appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) Pointer Size";
-		createAndCommentData(program, addr, new ByteDataType(), comment, CommentType.EOL);
-		ptrSize = GccAnalysisUtils.readByte(program, addr);
-		curSize += BYTE_LEN;
-
-		return addr.add(BYTE_LEN);
-	}
-
-	/**
-	 * Creates the CIE Segment Size field at the specified location
-	 * (CIE version 4+).
-	 * 
-	 * @param addr Address at which the CIE segment size field should be created.
-	 * @return Address immediately following the CIE segment size field.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processSegmentSize(Address addr) throws MemoryAccessException {
-
-		/*
-		 * Create a new CIE Version field at the specified address and sets an
-		 * appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) Segment Size";
-		createAndCommentData(program, addr, new ByteDataType(), comment, CommentType.EOL);
-		segmentSize = GccAnalysisUtils.readByte(program, addr);
-		curSize += BYTE_LEN;
-
-		return addr.add(BYTE_LEN);
-	}
-
-	/**
-	 * Creates the CIE Code Alignment Factor Field.
-	 * 
-	 * @param addr Address at which the Code Alignment Factor field should be created.
-	 * @return Address immediately following the Code Alignment Factor field.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processCodeAlign(Address addr) throws MemoryAccessException {
-
-		/*
-		 * Create a new CIE code alignment field at the specified address and
-		 * sets an appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) Code Alignment";
-
-		LEB128Info uleb128 = GccAnalysisUtils.readULEB128Info(program, addr);
-
-		codeAlignFactor = (int) uleb128.asLong();
-
-		createAndCommentData(program, addr, UnsignedLeb128DataType.dataType, comment,
-			CommentType.EOL);
-
-		curSize += uleb128.getLength();
-
-		return addr.add(uleb128.getLength());
-	}
-
-	/**
-	 * Creates the CIE Data Alignment Factor field.
-	 * 
-	 * @param addr Address at which the Data Alignment Factor field should be created.
-	 * @return Address immediately following the Data Alignment Factor field.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processDataAlign(Address addr) throws MemoryAccessException {
-
-		/*
-		 * Create a new CIE data alignment field at the specified address and
-		 * sets an appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) Data Alignment";
-
-		LEB128Info sleb128 = GccAnalysisUtils.readSLEB128Info(program, addr);
-
-		dataAlignFactor = (int) sleb128.asLong();
-
-		createAndCommentData(program, addr, SignedLeb128DataType.dataType, comment,
-			CommentType.EOL);
-
-		curSize += sleb128.getLength();
-
-		return addr.add(sleb128.getLength());
-	}
-
-	/**
-	 * Creates the CIE Return Address Register field.
-	 * 
-	 * @param addr Address at which the Return Address Register field should be created.
-	 * @return Address immediately following the Return Address field.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processReturnAddrRegister(Address addr) throws MemoryAccessException {
-
-		/*
-		 * Create a new CIE Return Address Register field at the specified
-		 * address and sets an appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) Return Address Register Column";
-
-		int encodedLen = 0;
-		DataType encodedDt = null;
-		if (version == (byte) 1) {
-			returnAddrRegister = GccAnalysisUtils.readByte(program, addr);
-			encodedDt = new ByteDataType();
-			// TODO Instead use the following data type once it can correctly determine the register.
-			// encodedDt = new DwarfRegisterByteDataType();
-			encodedLen = BYTE_LEN;
-		}
-		else {
-
-			LEB128Info uleb128 = GccAnalysisUtils.readULEB128Info(program, addr);
-
-			encodedDt = UnsignedLeb128DataType.dataType;
-			// TODO Instead use the following data type once it can correctly determine the register.
-			// encodedDt = new DwarfRegisterLeb128DataType();
-
-			encodedLen = uleb128.getLength();
-			returnAddrRegister = (int) uleb128.asLong();
-
-		}
-
-		createAndCommentData(program, addr, encodedDt, comment, CommentType.EOL);
-		curSize += encodedLen;
-
-		return addr.add(encodedLen);
-	}
-
-	/**
-	 * Creates the CIE augmentation data length.
-	 * 
-	 * @param addr Address at which the augmentation data length field should be created.
-	 * @return Address immediately following the augmentation data length.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processAugmentationDataLength(Address addr) throws MemoryAccessException {
-
-		/*
-		 * Create a new Augmentation Data Length field at the specified address
-		 * and sets an appropriate comment for the new structure.
-		 */
-		String comment = "(CIE) Augmentation Data Length";
-
-		LEB128Info uleb128 = GccAnalysisUtils.readULEB128Info(program, addr);
-
-		augmentationDataLength = (int) uleb128.asLong();
-
-		createAndCommentData(program, addr, UnsignedLeb128DataType.dataType, comment,
-			CommentType.EOL);
-
-		curSize += uleb128.getLength();
-
-		return addr.add(uleb128.getLength());
-
-	}
-
-	/**
-	 * Reads the CIE Augmentation Data and holds it in this class. This block of data is
-	 * defined by the contents of the Augmentation String and is only present if
-	 * the Augmentation string contains the character 'z'. Length of this string
-	 * is given by the Augmentation length.
-	 * 
-	 * @param addr Address at which the Augmentation Data array should be created.
-	 * @return Address immediately following the Augmentation Data
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address grabAugmentationData(Address addr) throws MemoryAccessException {
-
-		/*
-		 * Copies the Augmentation Data at the specified address into <code>augmentationData</code>
-		 * so it can be processed.
-		 */
-		augmentationData = new byte[augmentationDataLength];
-		int numBytesRead = program.getMemory().getBytes(addr, augmentationData);
-
-		curSize += numBytesRead;
-
-		return addr.add(numBytesRead);
-	}
-
-	/**
-	 * Creates the initial set of Call Frame instructions. The
-	 * number of instructions is determined by the remaining space in the CIE
-	 * record.
-	 * 
-	 * @param addr Address at which the initial instructions array should be created.
-	 * @return Address immediately following the initial instructions array
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 */
-	private Address processInitialInstructions(Address addr) throws MemoryAccessException {
-		CreateArrayCmd arrayCmd = null;
-
-		// Create initial instructions array with remaining bytes
-		initialInstructionCount = intLength - curSize;
-		arrayCmd = new CreateArrayCmd(addr, initialInstructionCount, new ByteDataType(), BYTE_LEN);
-		arrayCmd.applyTo(program);
-		SetCommentCmd.createComment(program, addr, "(CIE) Initial Instructions", CommentType.EOL);
-
-		initialInstructions = new byte[initialInstructionCount];
-		int numBytesRead = program.getMemory().getBytes(addr, initialInstructions);
-
-		// *** The following commented out code is for debugging purposes. ***
-//		DwarfCallFrameOpcodeParser parser =
-//			new DwarfCallFrameOpcodeParser(program, addr, numBytesRead);
-//		parser.parse();
-
-		curSize += numBytesRead;
-
-		try {
-			return addr.add(numBytesRead);
-		}
-		catch (AddressOutOfBoundsException e) {
-			return null; // reached end of block
-		}
-	}
-
-	/**
-	 * Creates a Common Information Entry (CIE) at <code>cieAddress</code>. 
-	 * <br>Note: This method must get called before any of the "get..." methods.
-	 * 
-	 * @param cieAddress the address where the CIE should be created.
-	 * @throws MemoryAccessException if memory for the CIE couldn't be read.
-	 * @throws ExceptionHandlerFrameException if some of the CIE information couldn't be created.
-	 */
-	public void create(Address cieAddress)
-			throws MemoryAccessException, ExceptionHandlerFrameException {
-
-		if (cieAddress == null || monitor.isCancelled()) {
+		if (lenInfo.length() == 0) {
+			// end-of-list marker (typically should be caught earlier by FrameRecordContainer) 
 			return;
 		}
 
-		baseAddress = cieAddress;
-		monitor.setMessage("Creating Common Information Entries");
-
-		Address currentAddress = cieAddress;
-
-		// See if processing should stop due to the current length field == 0
-		if (program.getMemory().getInt(currentAddress) == 0) {
-			markEndOfFrame(currentAddress);
-			endOfFrame = true;
-			return;
+		if (lenInfo.length() < 0 || lenInfo.length() > FrameRecordContainer.MAX_SANE_ELEMENT_LEN) {
+			throw new IOException(
+				"CIE length too long at %s: %d".formatted(address, lenInfo.length()));
 		}
 
-		// NOTE: The process... method calls that follow are order dependent.
-		//       Each one is passed the address of the field it will process and 
-		//       returns the next address after that field, which will then be 
-		//       used by the next field's process method.
+		// restrict our view to just the expected range
+		long expectedTotalLen = lenInfo.lenLength() + lenInfo.length();
+		br = new BinaryReader(new MemoryByteProvider(program.getMemory(), address,
+			address.add(expectedTotalLen)), !program.getMemory().isBigEndian());
+		br.setPointerIndex(lenInfo.lenLength());
 
-		// Create the CIE length field
-		currentAddress = processCieLength(currentAddress);
-		currentAddress = processExtendedLength(currentAddress);
+		boolean isInDebugFrame = container.isDwarfDebugFrame();
 
-		/* Create the CIE fields & update the current address as you go. */
-
-		currentAddress = processCieId(currentAddress);
-		currentAddress = processVersion(currentAddress);
-		currentAddress = processAugmentationString(currentAddress);
-
-		if (version >= (byte) 4) {
-			currentAddress = processPointerSize(currentAddress);
-			currentAddress = processSegmentSize(currentAddress);
+		cieId =
+			isInDebugFrame ? br.readNextUnsignedValue(lenInfo.intSize()) : br.readNextUnsignedInt();
+		long expectedId = isInDebugFrame
+				? FrameRecordContainer.getDwarfFFs(lenInfo)  // DWARF == -1
+				: 0; // eh_frame == 0
+		if (cieId != expectedId) {
+			throw new IOException("Bad CIE Id: %#x at %s".formatted(cieId, address));
 		}
 
-		currentAddress = processCodeAlign(currentAddress);
-		currentAddress = processDataAlign(currentAddress);
-		currentAddress = processReturnAddrRegister(currentAddress);
+		version = br.readNextUnsignedByte();
+		long strStart = br.getPointerIndex();
+		augString = br.readNextUtf8String();
+		strLen = (int) (br.getPointerIndex() - strStart);
 
-		if (isInDebugFrame) {
-			fdeEncoding = 0x0;
-		}
-		else {
-			currentAddress = processAugmentationInfo(currentAddress);
+		if (version >= 4) {
+			ptrSize = br.readNextUnsignedByte();
+			segmentSize = br.readNextUnsignedByte();
 		}
 
-		/*
-		 * Add initial instructions section and possible padding from remaining bytes.
-		 */
-		if (!hasExtLength) {
-			if (curSize < intLength) {
-				currentAddress = processInitialInstructions(currentAddress);
-			}
+		codeAlignFactorInfo = br.readNext(LEB128Info::unsigned);
+		dataAlignFactorInfo = br.readNext(LEB128Info::signed);
+
+		if (version == 1) {
+			returnAddrRegister = br.readNextUnsignedByte();
 		}
 		else {
-			throw new ExceptionHandlerFrameException("ExtLength is not completely implemented.");
+			returnAddrRegInfo = br.readNext(LEB128Info::unsigned);
 		}
 
-		nextAddress = currentAddress;
-	}
+		if (!isInDebugFrame && isValidAugmentationString()) {
+			augDataLenInfo = br.readNext(LEB128Info::unsigned);
 
-	private void markEndOfFrame(Address addr) {
-		createAndCommentData(program, addr, dwordDT, "End of Frame", CommentType.EOL);
-		SetCommentCmd commentCmd = new SetCommentCmd(addr, CommentType.PLATE, "END OF FRAME");
-		commentCmd.applyTo(program);
-	}
+			int augDataLen = augDataLenInfo.asUInt32();
+			long augDataStart = br.getPointerIndex();
+			byte[] augDataBytes = br.readNextByteArray(augDataLen);
 
-	private int getIntegerLength() {
-		ByteBuffer bb = ByteBuffer.wrap(enc_length);
-		if (program.getMemory().isBigEndian()) {
-			bb.order(ByteOrder.BIG_ENDIAN);
-		}
-		else {
-			bb.order(ByteOrder.LITTLE_ENDIAN);
-		}
-		return bb.getInt();
-	}
+			int augDataIndex = 0;
+			for (int idx = 1 /* skip 'z' */; idx < augString.length() &&
+				augDataIndex < augDataBytes.length; idx++) {
 
-	private Address processExtendedLength(Address addr) throws MemoryAccessException {
-		/*
-		 * If length == 0xfffffff, then next 8-bytes indicate the length of the
-		 * CIE structure. (Not including the "Length" field itself)
-		 */
-		if (intLength == 0xffffffff) {
-			hasExtLength = true;
-			String comment = "(CIE) Extended Length";
-			createAndCommentData(program, addr, new QWordDataType(), comment, CommentType.EOL);
-			program.getMemory().getBytes(addr, enc_extLength);
-			addr = addr.add(QWORD_LEN);
-			curSize += QWORD_LEN;
-		}
-		return addr;
-	}
+				char ch = augString.charAt(idx);
+				int augDataValue = Byte.toUnsignedInt(augDataBytes[augDataIndex]);
 
-	private Address processAugmentationInfo(Address addr) throws MemoryAccessException {
-
-		/*
-		 * If the first character is a 'z', Augmentation Data is included.
-		 */
-		if (augmentationString != null && augmentationString.length() > 0 &&
-			augmentationString.charAt(0) == 'z') {
-
-			// Create the Augmentation Data Length and Augmentation Data fields
-			addr = processAugmentationDataLength(addr);
-			Address augmentationDataAddr = addr;
-			addr = grabAugmentationData(addr);
-
-			int augmentationDataIndex = 0;
-			for (int idx = 1; idx < augmentationString.length(); idx++) {
-				if (augmentationDataIndex >= augmentationData.length) {
-					break;
-				}
-				int augData = augmentationData[augmentationDataIndex] & 0xFF;
-
-				char ch = augmentationString.charAt(idx);
 				switch (ch) {
 					case 'L':
-						processLsdaEncoding(augmentationDataAddr, augmentationDataIndex, augData);
-						augmentationDataIndex++;
+						lsdaEncoding = augDataValue;
+						augDataIndex++;
 						break;
 
 					case 'R':
-						processFdeEncoding(augmentationDataAddr, augmentationDataIndex, augData);
-						augmentationDataIndex++;
+						fdeEncoding = augDataValue;
+						augDataIndex++;
 						break;
 
 					case 'S':
-						Msg.debug(this, "stack frame..");
+						Msg.debug(Cie.class, "stack frame..");
 						break;
 
 					case 'P':
 
-						DwarfEHDecoder personalityDecoder = processPersonalityEncoding(
-							augmentationDataAddr, augmentationDataIndex, augData);
-						augmentationDataIndex++;
+						int personalityFuncEncoding = augDataValue;
+						augDataIndex++;
+						if (augDataIndex >= augDataBytes.length) {
+							throw new IOException();
+						}
+						personalityFunc = container.decodeAddress(
+							address.add(augDataStart + augDataIndex), personalityFuncEncoding);
+						augDataIndex += personalityFunc.valueLength();
+						break;
+				}
+			}
+		}
 
-						DwarfDecodeContext personalityDecodeContext =
-							processPersonalityFunctionPointer(augmentationDataAddr,
-								augmentationDataIndex, personalityDecoder);
-						augmentationDataIndex += personalityDecodeContext.getEncodedLength();
+		if (br.hasNext()) {
+			initialInstructionCount = (int) (expectedTotalLen - br.getPointerIndex());
+			initialInstructions = br.readNextByteArray(initialInstructionCount);
+		}
+	}
+
+	@Override
+	public void markup(FrameRecordContainer container, TaskMonitor monitor)
+			throws CodeUnitInsertionException {
+		Program program = container.getProgram();
+
+		FrameSectionAnalyzer.labelAddress("cie", program, address);
+
+		DataType dt = lenInfo.length() == 0
+				? lenInfo.getDataType(FrameRecordContainer.GCC_CP)
+				: getStructure(container);
+
+		DataUtilities.createData(program, address, dt, -1, ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
+
+		if (lenInfo.length() == 0) {
+			return;
+		}
+
+		if (personalityFunc != null) {
+			program.getReferenceManager()
+					.addMemoryReference(personalityFunc.valueAddress(), personalityFunc.asAddress(),
+						RefType.DATA, SourceType.ANALYSIS, 0);
+		}
+	}
+
+	public Structure getStructure(FrameRecordContainer container) {
+		// build a suffix string that will uniquely identify the contents of this CIE struct
+		// so that it won't conflict with another CIE struct that has differently sized or
+		// present fields.
+		String nameSuffix = "";
+
+		Structure struct = new StructureDataType(FrameRecordContainer.GCC_CP, "CIE", 0);
+		struct.setPackingEnabled(true);
+		struct.setExplicitPackingValue(1);
+
+		nameSuffix += "_len" + lenInfo.lenLength();
+		struct.add(lenInfo.getDataType(struct.getCategoryPath()), "length", "(CIE) Length");
+
+		struct.add(container.isDwarfDebugFrame()
+				? AbstractIntegerDataType.getUnsignedFixedLenDataType(lenInfo.intSize())
+				: UInt32TDataType.dataType,
+			"cie_id", "(CIE) ID");
+		struct.add(UInt8TDataType.dataType, "version", "(CIE) Version");
+		struct.add(StringUTF8DataType.dataType, strLen, "augmentation",
+			"(CIE) Augmentation String");
+
+		nameSuffix += "_v" + version;
+		if (version >= 4) {
+			struct.add(UInt8TDataType.dataType, "pointer_size", "(CIE) Pointer Size");
+			struct.add(UInt8TDataType.dataType, "segment_size", "(CIE) Segment Size");
+		}
+
+		nameSuffix += "_ca" + codeAlignFactorInfo.getLength();
+		struct.add(UnsignedLeb128DataType.dataType, codeAlignFactorInfo.getLength(),
+			"code_alignment", "(CIE) Code Alignment");
+
+		nameSuffix += "_da" + dataAlignFactorInfo.getLength();
+		struct.add(SignedLeb128DataType.dataType, dataAlignFactorInfo.getLength(), "data_alignment",
+			"(CIE) Data Alignment");
+
+		if (version == 1) {
+			struct.add(UInt8TDataType.dataType, "return_addr_reg",
+				"(CIE) Return Address Register Column");
+		}
+		else if (returnAddrRegInfo != null) {
+			nameSuffix += "_rar" + returnAddrRegInfo.getLength();
+			struct.add(UnsignedLeb128DataType.dataType, returnAddrRegInfo.getLength(),
+				"return_addr_reg", "(CIE) Return Address Register Column");
+		}
+
+		if (augString != null && augString.startsWith("z")) {
+			nameSuffix += "_aug" + augDataLenInfo.getLength();
+			struct.add(UnsignedLeb128DataType.dataType, augDataLenInfo.getLength(),
+				"augmentation_data_len", "(CIE) Augmentation Data Length");
+
+			for (int idx = 1 /* skip 'z' */; idx < augString.length(); idx++) {
+				char ch = augString.charAt(idx);
+				switch (ch) {
+					case 'L':
+						struct.add(DwarfEncodingModeDataType.dataType, "lsda_encoding_mode",
+							"(CIE Augmentation Data) LSDA Personality Function Pointer Encoding");
+						break;
+
+					case 'R':
+						struct.add(DwarfEncodingModeDataType.dataType, "fde_encoding_mode",
+							"(CIE Augmentation Data) FDE Encoding");
+						break;
+
+					case 'S':
+						Msg.debug(Cie.class, "stack frame..");
+						break;
+
+					case 'P':
+						if (personalityFunc != null) {
+							nameSuffix += "_pf" + personalityFunc.valueLength();
+
+							struct.add(DwarfEncodingModeDataType.dataType,
+								"personality_function_encoding_mode",
+								"(CIE Augmentation Data) LSDA Personality Function Pointer Encoding");
+
+							struct.add(personalityFunc.dataType(), personalityFunc.valueLength(),
+								"personality_function_ptr",
+								"(CIE Augmentation Data) Personality Function Pointer");
+						}
 
 						break;
 				}
-
 			}
 		}
-		return addr;
+
+		if (initialInstructionCount > 0) {
+			struct.add(new ArrayDataType(UInt8TDataType.dataType, initialInstructionCount),
+				"initial_instrs", "(CIE) Initial Instructions");
+			nameSuffix += "_init" + initialInstructionCount;
+		}
+
+		if (augString.startsWith("z")) {
+			nameSuffix += "_" + SymbolUtilities.replaceInvalidChars(augString, true);
+		}
+
+		try {
+			String finalStructName = struct.getName() + nameSuffix;
+			struct.setName(finalStructName);
+		}
+		catch (InvalidNameException | DuplicateNameException e) {
+			// shouldn't happen
+		}
+
+		return struct;
 	}
 
-	private void processLsdaEncoding(Address augmentationDataAddr, int augmentationDataIndex,
-			int augData) {
-
-		lsdaEncoding = augData;
-
-		String lsdaComment = "(CIE Augmentation Data) LSDA Personality Function Pointer Encoding";
-
-		createAndCommentData(program, augmentationDataAddr.add(augmentationDataIndex),
-			new DwarfEncodingModeDataType(), lsdaComment, CommentType.EOL);
+	public int getPointerSize(Program program) {
+		return version < 4 ? program.getDefaultPointerSize() : ptrSize;
 	}
 
-	private void processFdeEncoding(Address augmentationDataAddr, int augmentationDataIndex,
-			int augData) {
-
-		fdeEncoding = augData;
-
-		createAndCommentData(program, augmentationDataAddr.add(augmentationDataIndex),
-			new DwarfEncodingModeDataType(), "(CIE Augmentation Data) FDE Encoding",
-			CommentType.EOL);
-	}
-
-	private DwarfEHDecoder processPersonalityEncoding(Address augmentationDataAddr,
-			int augmentationDataIndex, int augData) {
-
-		personalityFuncAddrEncoding = augData;
-
-		DwarfEHDecoder personalityDecoder =
-			DwarfDecoderFactory.getDecoder(personalityFuncAddrEncoding);
-		String prsnltyComment = "(CIE Augmentation Data) Personality Function Pointer Encoding";
-
-		createAndCommentData(program, augmentationDataAddr.add(augmentationDataIndex),
-			new DwarfEncodingModeDataType(), prsnltyComment, CommentType.EOL);
-		return personalityDecoder;
-	}
-
-	private DwarfDecodeContext processPersonalityFunctionPointer(Address augmentationDataAddr,
-			int augmentationDataIndex, DwarfEHDecoder personalityDecoder)
-			throws MemoryAccessException {
-
-		DwarfDecodeContext personalityDecodeContext =
-			new DwarfDecodeContext(program, augmentationDataAddr.add(augmentationDataIndex));
-		personalityFuncAddr = personalityDecoder.decodeAddress(personalityDecodeContext);
-
-		DataType prnsFuncPtrDt = personalityDecoder.getDataType(program);
-
-		createAndCommentData(program, augmentationDataAddr.add(augmentationDataIndex),
-			prnsFuncPtrDt,
-			"(CIE Augmentation Data) Personality Function Pointer (" + personalityFuncAddr + ")",
-			CommentType.EOL);
-
-		program.getReferenceManager()
-				.addMemoryReference(augmentationDataAddr.add(augmentationDataIndex),
-					personalityFuncAddr, RefType.DATA, SourceType.ANALYSIS, 0);
-		return personalityDecodeContext;
-	}
-
-	/**
-	 * Method that returns the address immediately following the Common Information Entry
-	 * 
-	 * @return Address immediately following the CIE
-	 */
-	public Address getNextAddress() {
-		return nextAddress;
+	public int getVersion() {
+		return version;
 	}
 
 	/**
@@ -682,7 +343,15 @@ public class Cie extends GccAnalysisClass {
 	 * @return the augmentation string.
 	 */
 	public String getAugmentationString() {
-		return augmentationString;
+		return augString;
+	}
+
+	public boolean isValidAugmentationString() {
+		return augString != null && augString.startsWith("z");
+	}
+
+	public boolean hasLDSAAugmentation() {
+		return isValidAugmentationString() && augString.indexOf('L') > 0;
 	}
 
 	/**
@@ -722,24 +391,6 @@ public class Cie extends GccAnalysisClass {
 	}
 
 	/**
-	 * Gets the address where this CIE is located in the program.
-	 * 
-	 * @return the address of this CIE.
-	 */
-	public Address getAddress() {
-		return baseAddress;
-	}
-
-	/**
-	 * Gets the value of the data alignment factor for this CIE record.
-	 * 
-	 * @return the data alignment factor
-	 */
-	public int getDataAlignment() {
-		return dataAlignFactor;
-	}
-
-	/**
 	 * Gets the value of the code alignment factor for this CIE record.
 	 * 
 	 * @return the code alignment factor
@@ -755,34 +406,7 @@ public class Cie extends GccAnalysisClass {
 	 * @return true if we are at end of frame due to encountering a zero length record.
 	 */
 	public boolean isEndOfFrame() {
-		return endOfFrame;
-	}
-
-	/**
-	 * Gets the segment size for this CIE record.
-	 * 
-	 * @return the segment size
-	 */
-	public int getSegmentSize() {
-		return segmentSize;
-	}
-
-	/**
-	 * Gets the return address register column for this CIE record.
-	 * 
-	 * @return the return address register column
-	 */
-	public int getReturnAddressRegisterColumn() {
-		return returnAddrRegister;
-	}
-
-	/**
-	 * Gets the ID for this CIE record.
-	 * 
-	 * @return the CIE identifier
-	 */
-	public int getCieId() {
-		return cieId;
+		return lenInfo == null || lenInfo.length() == 0;
 	}
 
 }
