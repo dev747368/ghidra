@@ -19,6 +19,7 @@ import java.io.IOException;
 
 import ghidra.app.plugin.exceptionhandlers.gcc.DwarfDecoderFactory;
 import ghidra.app.plugin.exceptionhandlers.gcc.DwarfEHDecoder;
+import ghidra.app.plugin.exceptionhandlers.gcc.DwarfEncodingMode;
 import ghidra.app.plugin.exceptionhandlers.gcc.datatype.DwarfEncodingModeDataType;
 import ghidra.app.plugin.exceptionhandlers.gcc.sections.*;
 import ghidra.app.util.bin.*;
@@ -55,8 +56,8 @@ public class Cie implements FrameRecordContainer.Element {
 	private int segmentSize;
 	private int codeAlignFactor;
 
-	private int fdeEncoding;
-	private int lsdaEncoding;
+	private DwarfEncodingMode fdeEncoding;
+	private DwarfEncodingMode lsdaEncoding;
 
 	private LEB128Info codeAlignFactorInfo;
 	private LEB128Info dataAlignFactorInfo;
@@ -154,24 +155,22 @@ public class Cie implements FrameRecordContainer.Element {
 
 			int augDataLen = augDataLenInfo.asUInt32();
 			long augDataStart = br.getPointerIndex();
-			byte[] augDataBytes = br.readNextByteArray(augDataLen);
+			long augDataEnd = augDataStart + augDataLen;
+			//byte[] augDataBytes = br.readNextByteArray(augDataLen);
 
-			int augDataIndex = 0;
 			for (int idx = 1 /* skip 'z' */; idx < augString.length() &&
-				augDataIndex < augDataBytes.length; idx++) {
+				br.getPointerIndex() < augDataEnd; idx++) {
 
 				char ch = augString.charAt(idx);
-				int augDataValue = Byte.toUnsignedInt(augDataBytes[augDataIndex]);
+				//int augDataValue = Byte.toUnsignedInt(augDataBytes[augDataIndex]);
 
 				switch (ch) {
 					case 'L':
-						lsdaEncoding = augDataValue;
-						augDataIndex++;
+						lsdaEncoding = br.readNext(DwarfEncodingMode::read);
 						break;
 
 					case 'R':
-						fdeEncoding = augDataValue;
-						augDataIndex++;
+						fdeEncoding = br.readNext(DwarfEncodingMode::read);
 						break;
 
 					case 'S':
@@ -180,16 +179,18 @@ public class Cie implements FrameRecordContainer.Element {
 
 					case 'P':
 
-						int personalityFuncEncoding = augDataValue;
-						augDataIndex++;
-						if (augDataIndex >= augDataBytes.length) {
+						DwarfEncodingMode personalityFuncEncoding = br.readNext(DwarfEncodingMode::read);
+						if (br.getPointerIndex() >= augDataEnd) {
 							throw new IOException();
 						}
-						personalityFunc = container.decodeAddress(
-							address.add(augDataStart + augDataIndex), personalityFuncEncoding);
-						augDataIndex += personalityFunc.valueLength();
+						personalityFunc = container.decodeAddress(br, address, null, personalityFuncEncoding);
 						break;
 				}
+			}
+			if (br.getPointerIndex() != augDataEnd) {
+				throw new IOException(
+					"Augmentation data length mismatch at %s: expected %d, got %d".formatted(address,
+						augDataLen, br.getPointerIndex() - augDataStart));
 			}
 		}
 
@@ -359,7 +360,7 @@ public class Cie implements FrameRecordContainer.Element {
 	 * 
 	 * @return the FDE address pointer encoding.
 	 */
-	public int getFDEEncoding() {
+	public DwarfEncodingMode getFDEEncoding() {
 		return fdeEncoding;
 	}
 
@@ -377,7 +378,7 @@ public class Cie implements FrameRecordContainer.Element {
 	 * 
 	 * @return the LSDA pointer encoding.
 	 */
-	public int getLSDAEncoding() {
+	public DwarfEncodingMode getLSDAEncoding() {
 		return lsdaEncoding;
 	}
 

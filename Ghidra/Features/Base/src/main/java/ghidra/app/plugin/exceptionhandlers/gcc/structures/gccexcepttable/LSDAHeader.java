@@ -15,333 +15,259 @@
  */
 package ghidra.app.plugin.exceptionhandlers.gcc.structures.gccexcepttable;
 
+import java.io.IOException;
+
 import ghidra.app.cmd.comments.SetCommentCmd;
 import ghidra.app.plugin.exceptionhandlers.gcc.*;
 import ghidra.app.plugin.exceptionhandlers.gcc.datatype.DwarfEncodingModeDataType;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.DecodedValue;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.FrameRecordContainer;
+import ghidra.app.util.bin.BinaryReader;
 import ghidra.app.util.bin.LEB128Info;
+import ghidra.app.util.bin.MemoryByteProvider;
 import ghidra.program.model.address.*;
 import ghidra.program.model.data.*;
+import ghidra.program.model.data.DataUtilities.ClearDataMode;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.mem.MemoryAccessException;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.program.model.symbol.Symbol;
+import ghidra.program.model.util.CodeUnitInsertionException;
+import ghidra.util.Msg;
+import ghidra.util.exception.DuplicateNameException;
+import ghidra.util.exception.InvalidInputException;
 import ghidra.util.task.TaskMonitor;
 
 /**
- * Defines the bounds of exception unwinding support, within a function, 
+ * Defines the bounds of exception unwinding support, within a function,
  * and unwind procedures.
- * * lpStartAddr is the program address where support begins. This value is 
+ * * lpStartAddr is the program address where support begins. This value is
  *   encoded according to lpStartEncoding.
- * * ttypeAddr is the location-relative program address, encoded per 
+ * * ttypeAddr is the location-relative program address, encoded per
  *   ttypeEncoding, of the associated C++ types table (types of thrown values).
  */
-public class LSDAHeader extends GccAnalysisClass {
+public class LSDAHeader {
 
 	static final int OMITTED_ENCODING_TYPE = 0xFF;
 
-	/* Class Members */
-	private RegionDescriptor region;
+	private final Address address;
 
-	private static final int BYTE_LEN = new ByteDataType().getLength();
-
-	private int lpStartEncoding = 0xFF;
+	private DwarfEncodingMode lpStartEncoding = DwarfEncodingMode.OMITTED;
 	private Address lpStartAddr;
-
-	private boolean hasTypeTable = false;
-	private int ttypeEncoding = OMITTED_ENCODING_TYPE;
+	private DwarfEncodingMode ttypeEncoding = DwarfEncodingMode.OMITTED;
 	private long ttypeOffset;
+	private LEB128Info ttypeOffsetInfo;
 	private Address ttypeAddr = Address.NO_ADDRESS;
-
-	private byte callSiteTableEncoding = (byte) OMITTED_ENCODING_TYPE;
-	private int callSiteTableLength = 0;
-
-	private long headerSize = 0;
-	private AddressRange tableBounds = null;
-
+	private DwarfEncodingMode callSiteTableEncoding = DwarfEncodingMode.OMITTED;
+	private int callSiteTableLength;
+	private LEB128Info callSiteTableLengthInfo;
+	private long headerSize;
+	private AddressRange tableBounds;
 	private Address nextAddress;
-
-	private static final int LPSTART_PTR_TYPETABLE_FLAG = 0x01;
-
-	private int curSize = 0;
 	private long callSiteTableHeaderSize;
 
-	/**
-	 * Constructor for the LSDA header which indicates encoding for the LSDA tables.
-	 * <br>Note: The <code>create(Address)</code> method must be called after constructing an 
-	 * LSDAHeader to associate it with an address before any of its "get..." methods are called.
-	 * @param monitor task monitor to see if the user has cancelled analysis.
-	 * @param program the program containing this header.
-	 * @param region the region of the program associated with this header.
-	 */
-	public LSDAHeader(TaskMonitor monitor, Program program, RegionDescriptor region) {
-		super(monitor, program);
-		this.region = region;
-	}
+	private DecodedValue lpStartPointerValue;
 
-	private Address createLPStartEncoding(Address addr) throws MemoryAccessException {
-
-		String comment = "(LSDA) LPStart Encoding";
-		createAndCommentData(program, addr, new DwarfEncodingModeDataType(), comment,
-			CommentType.EOL);
-		lpStartEncoding = GccAnalysisUtils.readByte(program, addr);
-
-		curSize += BYTE_LEN;
-		return addr.add(BYTE_LEN);
-	}
-
-	private static Address makeAddress(Program program, long offset) {
-		AddressFactory addrFactory = program.getAddressFactory();
-		AddressSpace ram = addrFactory.getDefaultAddressSpace();
-
-		return addrFactory.getAddress(ram.getSpaceID(), offset);
-	}
-
-	private Address createLPStartPointer(Address addr) throws MemoryAccessException {
-		String comment = "(LSDA) LPStart Offset";
-
-		DwarfEHDecoder decoder = DwarfDecoderFactory.getDecoder(lpStartEncoding);
-		if (decoder.getDataFormat() == DwarfEHDataDecodeFormat.DW_EH_PE_omit) {
-			lpStartAddr = region.getRangeStart();
-			return addr;
-		}
-
-		DwarfDecodeContext ctx = new DwarfDecodeContext(program, addr, region.getRangeStart());
-
-		long raw = decoder.decode(ctx);
-
-		// the bottom 4 bits are *not* part of the pointer
-		long controls = raw & 0x0F;
-		raw |= 0xF;
-		lpStartAddr = makeAddress(program, raw);
-
-		hasTypeTable = (controls & LPSTART_PTR_TYPETABLE_FLAG) == LPSTART_PTR_TYPETABLE_FLAG;
-
-		int encodedLen = ctx.getEncodedLength();
-
-		DataType encodedDt = decoder.getDataType(program);
-
-		createAndCommentData(program, addr, encodedDt, comment, CommentType.EOL);
-
-		curSize += encodedLen;
-		return addr.add(encodedLen);
-	}
-
-	private Address createTTypeEncoding(Address addr) throws MemoryAccessException {
-		String comment = "(LSDA) TType Encoding";
-
-		ttypeEncoding = GccAnalysisUtils.readByte(program, addr);
-
-		createAndCommentData(program, addr, new DwarfEncodingModeDataType(), comment,
-			CommentType.EOL);
-
-		curSize += BYTE_LEN;
-		return addr.add(BYTE_LEN);
-	}
-
-	private Address createTTypeOffset(Address addr) throws MemoryAccessException {
-		String comment = "(LSDA) TType Offset";
-
-		DwarfEHDecoder decoder = DwarfDecoderFactory.getDecoder(ttypeEncoding);
-		if (decoder.getDataFormat() == DwarfEHDataDecodeFormat.DW_EH_PE_omit) {
-			ttypeOffset = 0;
-			return addr;
-		}
-
-		LEB128Info uleb128 = GccAnalysisUtils.readULEB128Info(program, addr);
-
-		// this offset is based from the end of *this* field, and the base is the table's last byte
-		ttypeOffset = uleb128.asLong() + curSize + uleb128.getLength() - 1;
-
-		createAndCommentData(program, addr, UnsignedLeb128DataType.dataType, comment,
-			CommentType.EOL);
-
-		return addr.add(uleb128.getLength());
-	}
-
-	private Address createCallSiteTableEncoding(Address addr) throws MemoryAccessException {
-		String comment = "(LSDA) Call Site Table Encoding";
-		callSiteTableEncoding = GccAnalysisUtils.readByte(program, addr);
-
-		createAndCommentData(program, addr, new DwarfEncodingModeDataType(), comment,
-			CommentType.EOL);
-
-		curSize += BYTE_LEN;
-		return addr.add(BYTE_LEN);
-	}
-
-	private Address createCallSiteTableLength(Address addr) throws MemoryAccessException {
-		String comment = "(LSDA) Call Site Table Length";
-
-		LEB128Info uleb128 = GccAnalysisUtils.readULEB128Info(program, addr);
-
-		callSiteTableLength = (int) uleb128.asLong();
-
-		createAndCommentData(program, addr, UnsignedLeb128DataType.dataType, comment,
-			CommentType.EOL);
-
-		curSize += uleb128.getLength();
-		return addr.add(uleb128.getLength());
+	public LSDAHeader(Address address) {
+		this.address = address;
 	}
 
 	/**
-	 * Create a LSDA Header from the bytes at <code>addr</code>.
-	 * <br>Note: This method must get called before any of the "get..." methods.
-	 * @param addr the start (minimum address) of this LSDA header.
+	 * Deserializes this LSDA header from its starting address.
 	 * @throws MemoryAccessException if memory for the header couldn't be read.
+	 * @throws IOException if a required DWARF-encoded value cannot be decoded
 	 */
-	public void create(Address addr) throws MemoryAccessException {
+	public void read(FrameRecordContainer container, TaskMonitor monitor, RegionDescriptor region)
+			throws MemoryAccessException, IOException {
+		if (address == null || monitor.isCancelled()) {
+			return;
+		}
+		Program program = container.getProgram();
 
-		/* use current program location if 'addr' is null */
-		if (addr == null || monitor.isCancelled()) {
+		BinaryReader reader = new BinaryReader(
+			new MemoryByteProvider(program.getMemory(), address),
+			!program.getMemory().isBigEndian());
+
+		lpStartEncoding = reader.readNext(DwarfEncodingMode::read);
+
+		DwarfEHDecoder lpDecoder = DwarfDecoderFactory.getDecoder(lpStartEncoding);
+		if (lpStartEncoding.format() == DwarfEHDataDecodeFormat.DW_EH_PE_omit) {
+			lpStartAddr = region.getRangeStart();
+		}
+		else {
+			Address valueAddress = address.add(reader.getPointerIndex());
+			DwarfDecodeContext ctx =
+				new DwarfDecodeContext(program, valueAddress, region.getRangeStart());
+			lpStartPointerValue = container.decodeLong(ctx, lpStartEncoding);
+			if (lpStartPointerValue == null) {
+				throw new IOException("Unable to decode LSDA LPStart pointer at " + valueAddress);
+			}
+			lpStartAddr = makeAddress(program, lpStartPointerValue.asLong());
+			reader.setPointerIndex(reader.getPointerIndex() + lpStartPointerValue.valueLength());
+		}
+
+		ttypeEncoding = reader.readNextUnsignedByte();
+
+		DwarfEHDecoder typeDecoder = DwarfDecoderFactory.getDecoder(ttypeEncoding);
+		if (typeDecoder.getDataFormat() != DwarfEHDataDecodeFormat.DW_EH_PE_omit) {
+			int ttypeOffsetFieldIndex = reader.getPointerIndex();
+			ttypeOffsetInfo = reader.readNext(LEB128Info::unsigned);
+			ttypeOffset = ttypeOffsetInfo.asLong() + ttypeOffsetFieldIndex +
+				ttypeOffsetInfo.getLength() - 1;
+		}
+
+		int callSiteTableStart = reader.getPointerIndex();
+		callSiteTableEncoding = (byte) reader.readNextUnsignedByte();
+		callSiteTableLengthInfo = reader.readNext(LEB128Info::unsigned);
+		callSiteTableLength = (int) callSiteTableLengthInfo.asLong();
+
+		headerSize = reader.getPointerIndex();
+		callSiteTableHeaderSize = reader.getPointerIndex() - callSiteTableStart;
+		Address extent = address.add(reader.getPointerIndex() +
+			getCallSiteTableLength() - 1L);
+		if (ttypeEncoding != OMITTED_ENCODING_TYPE) {
+			ttypeAddr = address.add(ttypeOffset);
+			extent = ttypeAddr;
+		}
+		tableBounds = new AddressRangeImpl(address, extent);
+		nextAddress = address.add(reader.getPointerIndex());
+	}
+
+	public void markup(Program program, TaskMonitor monitor) throws CodeUnitInsertionException {
+		if (monitor.isCancelled() || nextAddress == null) {
 			return;
 		}
 
-		monitor.setMessage("Creating GCC Exception Table Header");
-		Address baseAddr = addr;
+		Structure struct = new StructureDataType(CategoryPath.ROOT,
+			"LSDA_Header_" + lpStartEncoding + "_" + ttypeEncoding + "_" +
+				Byte.toUnsignedInt(callSiteTableEncoding) + "_" + lpStartPointerLength() + "_" +
+				ttypeOffsetLength() + "_" + callSiteTableLengthInfo.getLength(), 0);
+		struct.setPackingEnabled(true);
+		struct.setExplicitPackingValue(1);
 
-		addr = createLPStartEncoding(addr);
+		struct.add(new DwarfEncodingModeDataType(), "lpstart_encoding", "(LSDA) LPStart Encoding");
 
-		addr = createLPStartPointer(addr);
-
-		addr = createTTypeEncoding(addr);
-
-		addr = createTTypeOffset(addr);
-
-		Address callSiteTableStart = addr;
-		addr = createCallSiteTableEncoding(addr);
-
-		addr = createCallSiteTableLength(addr);
-
-		headerSize = addr.subtract(baseAddr);
-		callSiteTableHeaderSize = addr.subtract(callSiteTableStart);
-
-		Address extent = addr.add(getCallSiteTableLength() - 1);
-
-		if (ttypeEncoding != OMITTED_ENCODING_TYPE) {
-			ttypeAddr = baseAddr.add(ttypeOffset);
-			extent = ttypeAddr;
+		if (lpStartPointerValue != null) {
+			struct.add(lpStartPointerValue.dataType(), lpStartPointerValue.valueLength(), "lpstart_offset",
+				"(LSDA) LPStart Offset");
 		}
 
-		tableBounds = new AddressRangeImpl(baseAddr, extent);
+		struct.add(new DwarfEncodingModeDataType(), "ttype_encoding", "(LSDA) TType Encoding");
 
-		String tableLabel = "lsda_exception_table_" + baseAddr;
+		if (ttypeOffsetInfo != null) {
+			struct.add(UnsignedLeb128DataType.dataType, ttypeOffsetInfo.getLength(), "ttype_offset",
+				"(LSDA) TType Offset");
+		}
 
+		struct.add(new DwarfEncodingModeDataType(), "call_site_encoding", "(LSDA) Call Site Table Encoding");
+
+		struct.add(UnsignedLeb128DataType.dataType, callSiteTableLengthInfo.getLength(), "call_site_table_length",
+				"(LSDA) Call Site Table Length");
+
+		DataUtilities.createData(program, address, struct, -1, ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
+
+		Address currentAddress = address;
+		SetCommentCmd.createComment(program, currentAddress, "(LSDA) LPStart Encoding",			CommentType.EOL);
+
+		currentAddress = currentAddress.add(1);
+
+		if (lpStartPointerValue != null) {
+			SetCommentCmd.createComment(program, currentAddress, "(LSDA) LPStart Offset",
+				CommentType.EOL);
+			currentAddress = currentAddress.add(lpStartPointerValue.valueLength());
+		}
+		SetCommentCmd.createComment(program, currentAddress, "(LSDA) TType Encoding",
+			CommentType.EOL);
+		currentAddress = currentAddress.add(1);
+		if (ttypeOffsetInfo != null) {
+			SetCommentCmd.createComment(program, currentAddress, "(LSDA) TType Offset",
+				CommentType.EOL);
+			currentAddress = currentAddress.add(ttypeOffsetInfo.getLength());
+		}
+		SetCommentCmd.createComment(program, currentAddress, "(LSDA) Call Site Table Encoding",
+			CommentType.EOL);
+		currentAddress = currentAddress.add(1);
+		SetCommentCmd.createComment(program, currentAddress, "(LSDA) Call Site Table Length",
+			CommentType.EOL);
+
+		String tableLabel = "lsda_exception_table_" + address;
 		try {
-			Symbol sym = program.getSymbolTable().getPrimarySymbol(baseAddr);
+			Symbol sym = program.getSymbolTable().getPrimarySymbol(address);
 			if (sym == null) {
-				sym =
-					program.getSymbolTable().createLabel(baseAddr, tableLabel, SourceType.ANALYSIS);
+				program.getSymbolTable().createLabel(address, tableLabel, SourceType.ANALYSIS);
 			}
 			else {
 				sym.setName(tableLabel, SourceType.ANALYSIS);
 			}
 		}
-		catch (Exception e) {
-			// ignored
+		catch (InvalidInputException | DuplicateNameException e) {
+			Msg.error(this, "Unable to label LSDA header at " + address, e);
 		}
 
 		SetCommentCmd commentCmd =
-			new SetCommentCmd(baseAddr, CommentType.PLATE, "(LSDA) Exception Table");
+			new SetCommentCmd(address, CommentType.PLATE, "(LSDA) Exception Table");
 		commentCmd.applyTo(program);
-
-		nextAddress = addr;
 	}
 
-	/**
-	 * Gets the next address indicating the address after this LSDA header.
-	 * @return the next address after this LSDA header or null if this LSDA header hasn't been 
-	 * created at any address yet.
-	 */
+	private static Address makeAddress(Program program, long offset) {
+		AddressFactory addrFactory = program.getAddressFactory();
+		AddressSpace ram = addrFactory.getDefaultAddressSpace();
+		return addrFactory.getAddress(ram.getSpaceID(), offset);
+	}
+
+	private int lpStartPointerLength() {
+		return lpStartPointerValue == null ? 0 : lpStartPointerValue.valueLength();
+	}
+
+	private int ttypeOffsetLength() {
+		return ttypeOffsetInfo == null ? 0 : ttypeOffsetInfo.getLength();
+	}
+
 	public Address getNextAddress() {
 		return nextAddress;
 	}
 
-	/**
-	 * Gets the address range containing the LSDA header.
-	 * @return the address range of the header
-	 */
 	public AddressRange getBody() {
 		return tableBounds;
 	}
 
-	/**
-	 * Gets the size of this LSDA header.
-	 * @return the header size
-	 */
 	public long getHeaderSize() {
 		return headerSize;
 	}
 
-	/**
-	 * Gets the indicator of the encoding used for the landing pad start.
-	 * @return the LP start encoding
-	 */
 	public int getLPStartEncoding() {
 		return lpStartEncoding;
 	}
 
-	/**
-	 * Gets the landing pad start address.
-	 * @return the LP start address
-	 */
 	public Address getLPStartAddress() {
 		return lpStartAddr;
 	}
 
-	/**
-	 * Determines if this LSDA has a type table.
-	 * @return true if there is a type table
-	 */
 	public boolean hasTypeTable() {
-		return hasTypeTable && ttypeAddr != Address.NO_ADDRESS;
+		return ttypeAddr != Address.NO_ADDRESS;
 	}
 
-	/**
-	 * Gets the encoding used for the type table.
-	 * @return the value indicating the type table's encoding
-	 */
 	public int getTTypeEncoding() {
 		return ttypeEncoding;
 	}
 
-	/**
-	 * The offset from the start of the LSDA to the base address of the type table.
-	 * @return the type table offset
-	 */
 	public int getTTypeOffset() {
 		return (int) ttypeOffset;
 	}
 
-	/**
-	 * Gets the base address of the type table. The base address is the last byte (maximum address) 
-	 * of the type table. The type table is ordered in reverse.
-	 * @return the type table's base address or <code>Address.NO_ADDRESS</code>
-	 */
 	public Address getTTypeBaseAddress() {
 		return ttypeAddr;
 	}
 
-	/**
-	 * Gets the dwarf encoding used for the call site table.
-	 * @return the encoding value
-	 */
 	public int getCallSiteTableEncoding() {
 		return callSiteTableEncoding;
 	}
 
-	/**
-	 * Gets the length of the call site table.
-	 * @return the table length
-	 */
 	public int getCallSiteTableLength() {
 		return callSiteTableLength;
 	}
 
-	/**
-	 * Get the size of the header in the call site table.
-	 * @return the header size
-	 */
 	public int getCallSiteTableHeaderSize() {
 		return (int) callSiteTableHeaderSize;
 	}

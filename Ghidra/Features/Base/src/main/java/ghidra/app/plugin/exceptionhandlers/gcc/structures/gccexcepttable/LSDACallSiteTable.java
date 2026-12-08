@@ -15,120 +15,94 @@
  */
 package ghidra.app.plugin.exceptionhandlers.gcc.structures.gccexcepttable;
 
+import java.io.IOException;
 import java.util.*;
 
 import ghidra.app.cmd.comments.SetCommentCmd;
 import ghidra.app.plugin.exceptionhandlers.gcc.*;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.FrameRecordContainer;
 import ghidra.program.model.address.*;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.mem.MemoryAccessException;
+import ghidra.program.model.util.CodeUnitInsertionException;
 import ghidra.util.Msg;
 import ghidra.util.task.TaskMonitor;
 
 /**
- * Defines the specific program regions that may throw an exception within the 
+ * Defines the specific program regions that may throw an exception within the
  * context of the LSDA.
  */
-public class LSDACallSiteTable extends GccAnalysisClass {
+public class LSDACallSiteTable {
 
-	/* Class Members */
+	private final Address address;
 	private AddressRange bounds;
-
 	private Address nextAddress;
-
-	private RegionDescriptor region;
 	private List<LSDACallSiteRecord> records = new ArrayList<>();
 
-	/**
-	 * Constructor for a call site table.
-	 * <br>Note: The <code>create(Address)</code> method must be called after constructing an 
-	 * LSDACallSiteTable to associate it with an address before any of its "get..." methods are called.
-	 * @param monitor task monitor to see if the user has cancelled analysis.
-	 * @param program the program containing the call site table.
-	 * @param region the region of the program associated with the call site table.
-	 */
-	public LSDACallSiteTable(TaskMonitor monitor, Program program, RegionDescriptor region) {
-		super(monitor, program);
-		this.region = region;
+	public LSDACallSiteTable(Address address) {
+		this.address = address;
 	}
 
 	/**
-	 * Create a LSDA Call Site Table from the bytes at <code>addr</code>.
-	 * <br>Note: This method must get called before any of the "get..." methods.
-	 * @param addr the start (minimum address) of this call site table.
+	 * Deserializes this call site table from its starting address.
 	 * @throws MemoryAccessException if memory couldn't be accessed for the call site table
+	 * @throws IOException if a required encoded value cannot be decoded
 	 */
-	public void create(Address addr) throws MemoryAccessException {
-
+	public void read(FrameRecordContainer container, TaskMonitor monitor, RegionDescriptor region,
+			LSDAHeader header) throws MemoryAccessException, IOException {
 		records.clear();
-
-		/* use current program location if 'addr' is null */
-		if (addr == null || monitor.isCancelled()) {
+		if (address == null || monitor.isCancelled()) {
 			return;
 		}
-
-		LSDAHeader header = region.getLSDATable().getHeader();
-
 		if (header.getCallSiteTableLength() <= 0) {
+			nextAddress = address;
 			return;
 		}
+		monitor.setMessage("Creating GCC LSDA Call Site Table");
 
-		Address baseAddr = addr;
-		monitor.setMessage("Creating GCC LSDA Call Site Table ");
-
-		SetCommentCmd commentCmd =
-			new SetCommentCmd(baseAddr, CommentType.PLATE, "(LSDA) Call Site Table");
-		commentCmd.applyTo(program);
-
-		Address limit = baseAddr.add(header.getCallSiteTableLength() - 1);
-
-		DwarfEHDecoder callSiteDecoder =
-			DwarfDecoderFactory.getDecoder(header.getCallSiteTableEncoding());
-
-		long remain = limit.subtract(addr);
-
+		Address limit = address.add(header.getCallSiteTableLength() - 1);
+		Address currentAddress = address;
+		long remain = limit.subtract(currentAddress);
 		do {
-			LSDACallSiteRecord rec = new LSDACallSiteRecord(monitor, program, region);
-			rec.create(addr, callSiteDecoder);
-
-			verifyCallSiteRecord(rec);
-
+			LSDACallSiteRecord rec = new LSDACallSiteRecord(currentAddress);
+			rec.read(container, monitor, header);
+			if (monitor.isCancelled() || rec.getNextAddress() == null) {
+				nextAddress = currentAddress;
+				return;
+			}
+			verifyCallSiteRecord(rec, region);
 			records.add(rec);
-
-			addr = rec.getNextAddress();
-			remain = limit.subtract(addr);
-
+			currentAddress = rec.getNextAddress();
+			remain = limit.subtract(currentAddress);
 		}
 		while (remain > 0);
 
-		bounds = new AddressRangeImpl(baseAddr, baseAddr.add(header.getCallSiteTableLength()));
-
-		nextAddress = addr;
+		bounds = new AddressRangeImpl(address,
+			address.add(header.getCallSiteTableLength()));
+		nextAddress = currentAddress;
 	}
 
-	/**
-	 * Gets the end address of this call site table.
-	 * @return the table's end address.
-	 */
+	public void markup(Program program) throws CodeUnitInsertionException {
+		if (records.isEmpty()) {
+			return;
+		}
+		SetCommentCmd commentCmd =
+			new SetCommentCmd(address, CommentType.PLATE, "(LSDA) Call Site Table");
+		commentCmd.applyTo(program);
+		for (LSDACallSiteRecord record : records) {
+			record.markup(program);
+		}
+	}
+
 	Address getTableEndAddress() {
 		return bounds.getMaxAddress();
 	}
 
-	/**
-	 * Gets the next address indicating the address after this call site table.
-	 * @return the next address after this call site table or null if this table hasn't been 
-	 * created at any address yet.
-	 */
 	Address getNextAddress() {
 		return nextAddress;
 	}
 
-	/**
-	 * Gets all of the call site records in this table.
-	 * @return the call site records in this table or empty if no address has been established for 
-	 * this table.
-	 */
 	public List<LSDACallSiteRecord> getCallSiteRecords() {
 		return Collections.unmodifiableList(records);
 	}
@@ -138,12 +112,10 @@ public class LSDACallSiteTable extends GccAnalysisClass {
 			container.getMaxAddress().compareTo(child.getMaxAddress()) >= 0;
 	}
 
-	private void verifyCallSiteRecord(LSDACallSiteRecord rec) {
+	private void verifyCallSiteRecord(LSDACallSiteRecord rec, RegionDescriptor region) {
 		AddressRange body = region.getRange();
-
 		boolean containsCallSite = contains(body, rec.getCallSite());
 		boolean containsLandingPad = body.contains(rec.getLandingPad());
-
 		if (containsCallSite && containsLandingPad) {
 			return;
 		}
@@ -154,5 +126,4 @@ public class LSDACallSiteTable extends GccAnalysisClass {
 			Msg.error(this, "Function body does not contain the landing pad");
 		}
 	}
-
 }

@@ -21,8 +21,11 @@ import org.junit.*;
 
 import generic.test.AbstractGenericTest;
 import ghidra.app.plugin.exceptionhandlers.gcc.RegionDescriptor;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.FrameRecordContainer;
 import ghidra.program.database.ProgramBuilder;
 import ghidra.program.model.address.*;
+import ghidra.program.model.data.Structure;
+import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.Program;
 import ghidra.util.task.TaskMonitor;
 
@@ -57,6 +60,10 @@ public class LSDAHeaderTest extends AbstractGenericTest {
 
 		assertEquals(addr(0x100f), table.getHeader().getTTypeBaseAddress());
 		assertEquals(addr(0x1300), table.getTypeTable().getTypeInfoAddress(1));
+		LSDACallSiteRecord callSite = table.getCallSiteTable().getCallSiteRecords().get(0);
+		assertEquals(addr(0x1000), callSite.getCallSite().getMinAddress());
+		assertEquals(addr(0x1001), callSite.getCallSite().getMaxAddress());
+		assertEquals(addr(0x1002), callSite.getLandingPad());
 	}
 
 	@Test
@@ -74,10 +81,10 @@ public class LSDAHeaderTest extends AbstractGenericTest {
 	public void testThreeByteTTypeOffset() throws Exception {
 		builder.setBytes("0x1000", "ff 1b 80 80 01 01 00");
 
-		LSDAHeader header = new LSDAHeader(TaskMonitor.DUMMY, program, region());
+		LSDAHeader header = new LSDAHeader(addr(0x1000));
 		int id = program.startTransaction("lsda");
 		try {
-			header.create(addr(0x1000));
+			header.read(container(), TaskMonitor.DUMMY, region());
 		}
 		finally {
 			program.endTransaction(id, true);
@@ -86,14 +93,58 @@ public class LSDAHeaderTest extends AbstractGenericTest {
 		assertEquals(addr(0x5004), header.getTTypeBaseAddress());
 	}
 
+	@Test
+	public void testEncodedLPStartIsNotTreatedAsControlBits() throws Exception {
+		builder.setBytes("0x1000", "1b ff ff ff ff 1b 01 ff 00");
+		RegionDescriptor region = region();
+
+		LSDAHeader header = new LSDAHeader(addr(0x1000));
+		int id = program.startTransaction("lsda");
+		try {
+			header.read(container(), TaskMonitor.DUMMY, region);
+		}
+		finally {
+			program.endTransaction(id, true);
+		}
+
+		assertEquals(addr(0x1000), header.getLPStartAddress());
+		assertTrue(header.hasTypeTable());
+		assertEquals(addr(0x1007), header.getTTypeBaseAddress());
+	}
+
+	@Test
+	public void testReadAndMarkupAreSeparate() throws Exception {
+		builder.setBytes("0x1000", "ff 1b 0d 01 04 00 02 02 01 01 00 00 f4 02 00 00");
+		RegionDescriptor region = region();
+		region.setLSDAAddress(addr(0x1000));
+
+		int id = program.startTransaction("lsda");
+		try {
+			LSDATable table = new LSDATable(addr(0x1000));
+			table.read(container(), TaskMonitor.DUMMY, region);
+			assertNull(program.getListing().getDefinedDataAt(addr(0x1000)));
+
+			table.markup(program, TaskMonitor.DUMMY);
+			Data data = program.getListing().getDefinedDataAt(addr(0x1000));
+			assertNotNull(data);
+			assertTrue(data.getDataType() instanceof Structure);
+			Structure struct = (Structure) data.getDataType();
+			assertEquals(5, struct.getLength());
+		}
+		finally {
+			program.endTransaction(id, true);
+		}
+	}
+
 	private LSDATable createTable() throws Exception {
 		RegionDescriptor region = region();
 		region.setLSDAAddress(addr(0x1000));
 
 		int id = program.startTransaction("lsda");
 		try {
-			LSDATable table = new LSDATable(TaskMonitor.DUMMY, program);
-			table.create(addr(0x1000), region);
+			LSDATable table = new LSDATable(addr(0x1000));
+			table.read(container(), TaskMonitor.DUMMY, region);
+			table.markup(program, TaskMonitor.DUMMY);
 			return table;
 		}
 		finally {
@@ -105,6 +156,10 @@ public class LSDAHeaderTest extends AbstractGenericTest {
 		RegionDescriptor region = new RegionDescriptor(program.getMemory().getBlock(addr(0x1000)));
 		region.setIPRange(new AddressRangeImpl(addr(0x1000), addr(0x1100)));
 		return region;
+	}
+
+	private FrameRecordContainer container() {
+		return new FrameRecordContainer(program, program.getMemory().getBlock(addr(0x1000)), false);
 	}
 
 	private Address addr(long offset) {

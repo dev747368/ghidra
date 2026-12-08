@@ -167,22 +167,19 @@ public class FrameDescriptionEntry implements FrameRecordContainer.Element {
 				"Unable to retrive CIE %s from FDE at %s".formatted(cieAddr, address));
 		}
 
-		pcBeginVal =
-			container.decodeAddress(address.add(br.getPointerIndex()), cie.getFDEEncoding());
-		br.setPointerIndex(br.getPointerIndex() + pcBeginVal.valueLength());
+		pcBeginVal = container.decodeAddress(br, address, null, cie.getFDEEncoding());
 		// if pcBeginAddr == 0 or 0xffffff... == tombstoned record(??)
 
-		Address pcRangeValAddr = address.add(br.getPointerIndex());
 		if (isDebugFrame) {
 			int ptrSize = cie.getPointerSize(program);
 			// hand make a DecodeValue instance to simplify later logic 
 			pcRangeVal =
-				new DecodedValue(pcRangeValAddr,
+				new DecodedValue(address.add(br.getPointerIndex()),
 					AbstractIntegerDataType.getUnsignedFixedLenDataType(ptrSize),
 					ptrSize, br.readNextUnsignedValue(ptrSize));
 		}
 		else {
-			pcRangeVal = container.decodeLong(pcRangeValAddr, cie.getFDEEncoding());
+			pcRangeVal = container.decodeLong(br, address, null, cie.getFDEEncoding());
 			// TODO: force FDE Decoder instance to unsigned even if 'R' dwencmode is signed????
 			br.skip(pcRangeVal.valueLength());
 		}
@@ -294,8 +291,9 @@ public class FrameDescriptionEntry implements FrameRecordContainer.Element {
 			}
 			else {
 				try {
-					LSDATable table = new LSDATable(monitor, program);
-					table.create(lsdaPtr.asAddress(), region);
+					LSDATable table = new LSDATable(lsdaPtr.asAddress());
+					table.read(container, monitor, region);
+					table.markup(program, monitor);
 				}
 				catch (Exception e) {
 					Msg.error(this,

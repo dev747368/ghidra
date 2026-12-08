@@ -15,8 +15,7 @@
  */
 package ghidra.app.plugin.exceptionhandlers.gcc.datatype;
 
-import ghidra.app.plugin.exceptionhandlers.gcc.DwarfDecoderFactory;
-import ghidra.app.plugin.exceptionhandlers.gcc.DwarfEHDecoder;
+import ghidra.app.plugin.exceptionhandlers.gcc.DwarfEncodingMode;
 import ghidra.docking.settings.Settings;
 import ghidra.program.model.data.*;
 import ghidra.program.model.mem.MemBuffer;
@@ -69,26 +68,17 @@ public class DwarfEncodingModeDataType extends BuiltIn {
 
 	@Override
 	public Object getValue(MemBuffer buf, Settings settings, int length) {
-		int mode = -1;
 		try {
-			mode = buf.getByte(0) & 0xFF;
+			return DwarfEncodingMode.valueOf(buf.getUnsignedByte(0));
 		}
 		catch (MemoryAccessException mae) {
 			return null;
 		}
-		return DwarfDecoderFactory.getDecoder(mode);
 	}
 
 	@Override
 	public String getRepresentation(MemBuffer buf, Settings settings, int length) {
-		final int size = 1;
-		byte[] bytes = new byte[size];
-		if (buf.getBytes(bytes, 0) != size) {
-			return "??";
-		}
-
-		DwarfEHDecoder decoder = DwarfDecoderFactory.getDecoder(bytes[0]);
-
-		return decoder.toString();
+		Object val  = getValue(buf, settings, length);
+		return val != null ? val.toString() : "??";
 	}
 }

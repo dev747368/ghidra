@@ -15,219 +15,160 @@
  */
 package ghidra.app.plugin.exceptionhandlers.gcc.structures.gccexcepttable;
 
+import java.io.IOException;
+
 import ghidra.app.cmd.comments.SetCommentCmd;
-import ghidra.app.plugin.exceptionhandlers.gcc.*;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.DecodedValue;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.FrameRecordContainer;
+import ghidra.app.util.bin.BinaryReader;
 import ghidra.app.util.bin.LEB128Info;
+import ghidra.app.util.bin.MemoryByteProvider;
 import ghidra.program.model.address.*;
-import ghidra.program.model.data.DataType;
-import ghidra.program.model.data.UnsignedLeb128DataType;
+import ghidra.program.model.data.*;
+import ghidra.program.model.data.DataUtilities.ClearDataMode;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.mem.MemoryAccessException;
 import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.symbol.SourceType;
+import ghidra.program.model.util.CodeUnitInsertionException;
 import ghidra.util.task.TaskMonitor;
 
 /**
  * Defines the bounds of a try-catch region.
  */
-public class LSDACallSiteRecord extends GccAnalysisClass {
+public class LSDACallSiteRecord {
 
-	/* Class Members */
-	private RegionDescriptor region;
+	private final Address address;
 
-	private Address nextAddress;
-
-	private long callSitePosition;
-	private long callSiteLength;
-
-	private long landingPadOffset;
-	private int actionOffset;
+	private DecodedValue callSitePosition;
+	private DecodedValue callSiteLength;
+	private DecodedValue landingPadOffset;
+	private LEB128Info actionOffsetInfo;
 
 	private AddressRange callSiteRange;
 	private Address landingPadAddr;
+	private Address nextAddress;
 
-	/**
-	 * Constructor for a call site record.
-	 * <br>Note: The <code>create(Address)</code> method must be called after constructing an 
-	 * LSDACallSiteRecord to associate it with an address before any of its "get..." methods are 
-	 * called.
-	 * @param monitor task monitor to see if the user has cancelled analysis.
-	 * @param program the program containing the call site record.
-	 * @param region the region of the program associated with the call site record.
-	 */
-	public LSDACallSiteRecord(TaskMonitor monitor, Program program, RegionDescriptor region) {
-		super(monitor, program);
-		this.region = region;
+	public LSDACallSiteRecord(Address address) {
+		this.address = address;
 	}
 
-	/**
-	 * Creates data for a call site record at the indicated address and creates a comment to 
-	 * identify it as a call site record.
-	 * <br>Note: This method must get called before any of the "get..." methods.
-	 * @param addr the start (minimum address) of this call site record.
-	 * @param decoder decodes dwarf encoded information within the LSDA
-	 * @throws MemoryAccessException if memory couldn't be accessed for the call site record
-	 */
-	public void create(Address addr, DwarfEHDecoder decoder) throws MemoryAccessException {
-
-		/* use current program location if 'addr' is null */
-		if (addr == null || monitor.isCancelled())
+	public void read(FrameRecordContainer container, TaskMonitor monitor, LSDAHeader header)
+			throws MemoryAccessException, IOException {
+		if (monitor.isCancelled()) {
 			return;
+		}
 
-		Address baseAddr = addr;
-		monitor.setMessage("Creating LSDA Call Site Record");
+		Program program = container.getProgram();
+		int encoding = header.getCallSiteTableEncoding();
+		BinaryReader reader = new BinaryReader(
+			new MemoryByteProvider(program.getMemory(), address),
+			!program.getMemory().isBigEndian());
+		Address currentAddress = address.add(reader.getPointerIndex());
+		callSitePosition = requireDecodedValue(container.decodeLong(currentAddress, encoding),
+			"call-site position", currentAddress);
+		reader.setPointerIndex(reader.getPointerIndex() + callSitePosition.valueLength());
 
-		Address callSiteDataAddr = addr;
-		addr = createCallSitePosition(addr, decoder);
-		addr = createCallSiteLength(addr, decoder);
-		Address lpDataAddr = addr;
-		addr = createLandingPad(addr, decoder);
+		currentAddress = address.add(reader.getPointerIndex());
+		callSiteLength = requireDecodedValue(container.decodeLong(currentAddress, encoding),
+			"call-site length", currentAddress);
+		reader.setPointerIndex(reader.getPointerIndex() + callSiteLength.valueLength());
 
-		addr = createAction(addr);
+		currentAddress = address.add(reader.getPointerIndex());
+		landingPadOffset = requireDecodedValue(container.decodeLong(currentAddress, encoding),
+			"landing-pad offset", currentAddress);
+		reader.setPointerIndex(reader.getPointerIndex() + landingPadOffset.valueLength());
 
-		Address lpStart = region.getLSDATable().getHeader().getLPStartAddress();
+		actionOffsetInfo = reader.readNext(LEB128Info::unsigned);
+		nextAddress = address.add(reader.getPointerIndex());
 
-		Address callSiteBaseAddr = lpStart.add(getCallSitePosition());
-		Address callSiteExtentAddr = callSiteBaseAddr.add(getCallSiteLength() - 1);
-
+		Address lpStart = header.getLPStartAddress();
+		Address callSiteBaseAddr = lpStart.add(callSitePosition.asLong());
+		Address callSiteExtentAddr = callSiteBaseAddr.add(callSiteLength.asLong() - 1);
 		callSiteRange = new AddressRangeImpl(callSiteBaseAddr, callSiteExtentAddr);
+		landingPadAddr = lpStart.add(landingPadOffset.asLong());
+	}
 
-		landingPadAddr = lpStart.add(getLandingPadOffset());
+	public void markup(Program program) throws CodeUnitInsertionException {
+		Structure struct = new StructureDataType(CategoryPath.ROOT,
+			"LSDA_Call_Site_Record_" + callSitePosition.valueLength() + "_" +
+				callSiteLength.valueLength() + "_" + landingPadOffset.valueLength() + "_" +
+				actionOffsetInfo.getLength() + "_" + typeName(callSitePosition.dataType()) + "_" +
+				typeName(callSiteLength.dataType()) + "_" + typeName(landingPadOffset.dataType()),
+			0);
+		struct.setPackingEnabled(true);
+		struct.setExplicitPackingValue(1);
+		struct.add(callSitePosition.dataType(), callSitePosition.valueLength(),
+			"call_site_position", "(LSDA Call Site) IP Offset");
+		struct.add(callSiteLength.dataType(), callSiteLength.valueLength(),
+			"call_site_length", "(LSDA Call Site) IP Range Length");
+		struct.add(landingPadOffset.dataType(), landingPadOffset.valueLength(),
+			"landing_pad", "(LSDA Call Site) Landing Pad Address");
+		struct.add(UnsignedLeb128DataType.dataType, actionOffsetInfo.getLength(), "action",
+			getActionOffset() == 0
+					? "(LSDA Call Site) Action Table Offset (No action -- cleanup)"
+					: "(LSDA Call Site) Action Table Offset");
+		DataUtilities.createData(program, address, struct, -1, ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
 
 		SetCommentCmd commentCmd =
-			new SetCommentCmd(baseAddr, CommentType.PLATE, "(LSDA) Call Site Record");
+			new SetCommentCmd(address, CommentType.PLATE, "(LSDA) Call Site Record");
 		commentCmd.applyTo(program);
 
-		if (program.getMemory().contains(callSiteBaseAddr)) {
-			program.getReferenceManager()
-					.addMemoryReference(callSiteDataAddr, callSiteBaseAddr, RefType.DATA,
-						SourceType.ANALYSIS, 0);
+		SetCommentCmd.createComment(program, address, "(LSDA Call Site) IP Offset",
+			CommentType.EOL);
+		SetCommentCmd.createComment(program, address.add(callSitePosition.valueLength()),
+			"(LSDA Call Site) IP Range Length", CommentType.EOL);
+		Address callSiteDataAddr = callSitePosition.valueAddress();
+		Address landingPadFieldAddr = landingPadOffset.valueAddress();
+		SetCommentCmd.createComment(program, landingPadFieldAddr,
+			"(LSDA Call Site) Landing Pad Address", CommentType.EOL);
+		String actionComment = getActionOffset() == 0
+				? "(LSDA Call Site) Action Table Offset (No action -- cleanup)"
+				: "(LSDA Call Site) Action Table Offset";
+		SetCommentCmd.createComment(program,
+			landingPadFieldAddr.add(landingPadOffset.valueLength()),
+			actionComment, CommentType.EOL);
+		if (program.getMemory().contains(callSiteRange.getMinAddress())) {
+			program.getReferenceManager().addMemoryReference(callSiteDataAddr,
+				callSiteRange.getMinAddress(), RefType.DATA, SourceType.ANALYSIS, 0);
 		}
 
 		if (program.getMemory().contains(landingPadAddr)) {
-			program.getReferenceManager()
-					.addMemoryReference(lpDataAddr, landingPadAddr, RefType.DATA,
-						SourceType.ANALYSIS, 0);
+			program.getReferenceManager().addMemoryReference(landingPadFieldAddr, landingPadAddr,
+				RefType.DATA, SourceType.ANALYSIS, 0);
 		}
-
-		nextAddress = addr;
 	}
 
-	private Address createCallSitePosition(Address addr, DwarfEHDecoder decoder)
-			throws MemoryAccessException {
-		String comment = "(LSDA Call Site) IP Offset";
-
-		DwarfDecodeContext ctx = new DwarfDecodeContext(program, addr);
-
-		callSitePosition = decoder.decode(ctx);
-
-		int encodedLen = ctx.getEncodedLength();
-
-		DataType encodedDt = decoder.getDataType(program);
-
-		createAndCommentData(program, addr, encodedDt, comment, CommentType.EOL);
-
-		return addr.add(encodedLen);
+	private static String typeName(DataType dataType) {
+		return dataType.getName().replaceAll("[^A-Za-z0-9_]", "_");
 	}
 
-	private Address createCallSiteLength(Address addr, DwarfEHDecoder decoder)
-			throws MemoryAccessException {
-		String comment = "(LSDA Call Site) IP Range Length";
-
-		DwarfDecodeContext ctx = new DwarfDecodeContext(program, addr);
-
-		callSiteLength = decoder.decode(ctx);
-
-		int encodedLen = ctx.getEncodedLength();
-
-		DataType encodedDt = decoder.getDataType(program);
-
-		createAndCommentData(program, addr, encodedDt, comment, CommentType.EOL);
-
-		return addr.add(encodedLen);
-	}
-
-	private Address createLandingPad(Address addr, DwarfEHDecoder decoder)
-			throws MemoryAccessException {
-		String comment = "(LSDA Call Site) Landing Pad Address";
-
-		DwarfDecodeContext ctx = new DwarfDecodeContext(program, addr);
-
-		landingPadOffset = decoder.decode(ctx);
-
-		int encodedLen = ctx.getEncodedLength();
-
-		DataType encodedDt = decoder.getDataType(program);
-
-		createAndCommentData(program, addr, encodedDt, comment, CommentType.EOL);
-
-		return addr.add(encodedLen);
-	}
-
-	private Address createAction(Address addr) throws MemoryAccessException {
-		String comment = "(LSDA Call Site) Action Table Offset";
-
-		LEB128Info uleb128 = GccAnalysisUtils.readULEB128Info(program, addr);
-
-		actionOffset = (int) uleb128.asLong();
-
-		if (actionOffset == 0) {
-			comment += " (No action -- cleanup)";
+	private static DecodedValue requireDecodedValue(DecodedValue value, String field,
+			Address valueAddress) throws IOException {
+		if (value == null) {
+			throw new IOException("Unable to decode LSDA " + field + " at " + valueAddress);
 		}
-
-		createAndCommentData(program, addr, UnsignedLeb128DataType.dataType, comment,
-			CommentType.EOL);
-		return addr.add(uleb128.getLength());
+		return value;
 	}
 
-	/**
-	 * Gets the next address indicating the address after this call site record.
-	 * @return the next address after this call site record or null if this record hasn't been 
-	 * created at any address yet.
-	 */
 	Address getNextAddress() {
 		return nextAddress;
 	}
 
-	private long getCallSitePosition() {
-		return callSitePosition;
-	}
-
-	/**
-	 * Get the call site addresses which make up the <code>try</code>.
-	 * @return the address range of the call site
-	 */
 	public AddressRange getCallSite() {
 		return callSiteRange;
 	}
 
-	private long getCallSiteLength() {
-		return callSiteLength;
-	}
-
-	/**
-	 * Get the landing pad address which indicates the <code>catch</code> for this call site.
-	 * @return the landing pad address of the catch.
-	 */
 	public Address getLandingPad() {
 		return landingPadAddr;
 	}
 
-	/**
-	 * Gets the offset of the landing pad address from the landing pad start.
-	 * @return the landing pad offset
-	 */
 	public long getLandingPadOffset() {
-		return landingPadOffset;
+		return landingPadOffset.asLong();
 	}
 
-	/**
-	 * Get the offset into the action table for the first action record to be caught.
-	 * @return the offset into the action table
-	 */
 	public int getActionOffset() {
-		return actionOffset;
+		return (int) actionOffsetInfo.asLong();
 	}
-
 }

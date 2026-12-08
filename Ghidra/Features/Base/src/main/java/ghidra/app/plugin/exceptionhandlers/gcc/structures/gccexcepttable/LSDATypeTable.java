@@ -15,140 +15,195 @@
  */
 package ghidra.app.plugin.exceptionhandlers.gcc.structures.gccexcepttable;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import ghidra.app.cmd.comments.SetCommentCmd;
 import ghidra.app.plugin.exceptionhandlers.gcc.*;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.DecodedValue;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.FrameRecordContainer;
+import ghidra.app.util.bin.BinaryReader;
+import ghidra.app.util.bin.MemoryByteProvider;
 import ghidra.program.model.address.*;
 import ghidra.program.model.data.*;
+import ghidra.program.model.data.DataUtilities.ClearDataMode;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Program;
-import ghidra.program.model.mem.MemoryAccessException;
 import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.symbol.SourceType;
+import ghidra.program.model.util.CodeUnitInsertionException;
 import ghidra.util.task.TaskMonitor;
 
 /**
  * Stores addresses of __type_info structures for thrown values. Used by the Unwind routines
- * to determine if a given catch block appropriately handles a given exception-of-type. 
+ * to determine if a given catch block appropriately handles a given exception-of-type.
  */
-public class LSDATypeTable extends GccAnalysisClass {
+public class LSDATypeTable {
 
-	/* Class Members */
-	private RegionDescriptor region;
-
+	private final Address address;
+	private final List<TypeEntry> entries = new ArrayList<>();
+	private List<DecodedValue> typeInfoValues = new ArrayList<>(2);
+	private Address limit;
+	private Address alignedLimit;
+	private int stride;
+	private DataType encodedDataType;
 	private Address nextAddress;
 
-	private List<Address> typeInfoAddrs = new ArrayList<>(2);
-
-	/**
-	 * Constructor for a table of references to types that are associated with catch actions.
-	 * <br>Note: The <code>create(Address, Address)</code> method must be called after constructing 
-	 * an LSDATypeTable to associate it with an address before any of its "get..." methods 
-	 * are called.
-	 * @param monitor task monitor to see if the user has cancelled analysis.
-	 * @param program the program containing the type table.
-	 * @param region the region of the program associated with this type table.
-	 */
-	public LSDATypeTable(TaskMonitor monitor, Program program, RegionDescriptor region) {
-		super(monitor, program);
-		this.region = region;
+	public LSDATypeTable(Address address) {
+		this.address = address;
 	}
 
 	/**
-	 * Create a LSDA Type Table from the bytes between <code>bottom</code> and <code>top</code>. 
-	 * This table is built from bottom-to-top.
-	 * <br>Note: This method must get called before any of the "get..." methods.
-	 * @param bottom the bottom address of the type table
-	 * @param top the top address of the type table
+	 * Deserializes this reverse-ordered type table from its base address.
+	 * @param limit the first address after the action table
 	 */
-	public void create(Address bottom, Address top) {
-
-		if (bottom == null || top == null || monitor.isCancelled()) {
+	public void read(FrameRecordContainer container, TaskMonitor monitor, LSDAHeader header,
+			Address limit) throws IOException {
+		entries.clear();
+		typeInfoValues.clear();
+		if (address == null || limit == null || monitor.isCancelled()) {
 			return;
 		}
 
+		Program program = container.getProgram();
 		monitor.setMessage("Creating LSDA Type Table");
+		DwarfEHDecoder decoder = DwarfDecoderFactory.getDecoder(header.getTTypeEncoding());
+		encodedDataType = decoder.getDataType(program);
+		stride = decoder.getDecodeSize(program);
+		if (stride <= 0) {
+			throw new IOException("Invalid LSDA type table entry size: " + stride);
+		}
+		this.limit = limit;
+		alignedLimit = align4(limit);
 
-		int encoding = region.getLSDATable().getHeader().getTTypeEncoding();
-		DwarfEHDecoder decoder = DwarfDecoderFactory.getDecoder(encoding);
+		List<Address> slotAddresses = new ArrayList<>();
+		Address currentAddress = address.subtract(stride - 1);
+		while (currentAddress.compareTo(alignedLimit) >= 0) {
+			slotAddresses.add(currentAddress);
+			currentAddress = currentAddress.subtract(stride);
+		}
+		Collections.reverse(slotAddresses);
 
-		DataType encodedDt = decoder.getDataType(program);
-		int stride = decoder.getDecodeSize(program);
-
-		String comment = "Type Reference";
-
-		top = align4(top);
-
-		Address addr = bottom.subtract(stride - 1);
-
-		while (addr.compareTo(top) >= 0) {
-			DwarfDecodeContext ctx = new DwarfDecodeContext(program, addr);
-
+		Address readerAddress = slotAddresses.isEmpty() ? address : slotAddresses.get(0);
+		BinaryReader reader = new BinaryReader(
+			new MemoryByteProvider(program.getMemory(), readerAddress),
+			!program.getMemory().isBigEndian());
+		for (Address slotAddress : slotAddresses) {
+			int slotPointer = (int) slotAddress.subtract(readerAddress);
+			reader.setPointerIndex(slotPointer);
+			TypeEntry entry = new TypeEntry(slotAddress);
 			try {
-				Address typeRef = decoder.decodeAddress(ctx);
-
-				typeInfoAddrs.add(typeRef);
-
-				createAndCommentData(program, addr, encodedDt, comment, CommentType.EOL);
-
-				if (typeRef.getOffset() != 0) {
-					program.getReferenceManager()
-							.addMemoryReference(addr, typeRef, RefType.DATA, SourceType.ANALYSIS,
-								0);
+				entry.decodedValue = container.decodeAddress(slotAddress,
+					header.getTTypeEncoding());
+				if (entry.decodedValue == null) {
+					entry.unresolved = true;
 				}
-
+				else {
+					typeInfoValues.add(entry.decodedValue);
+					reader.setPointerIndex(reader.getPointerIndex() +
+						entry.decodedValue.valueLength());
+				}
 			}
-			catch (MemoryAccessException | AddressOutOfBoundsException e) {
-				// a pc-relative entry landing outside the address space throws the unchecked one
-				SetCommentCmd commentCmd =
-					new SetCommentCmd(addr, CommentType.EOL, "Unable to resolve pointer");
-				commentCmd.applyTo(program);
+			catch (AddressOutOfBoundsException e) {
+				entry.unresolved = true;
 			}
+			if (entry.unresolved) {
+				reader.setPointerIndex(reader.getPointerIndex() + stride);
+			}
+			entries.add(entry);
+		}
+		Collections.reverse(entries);
+		Collections.reverse(typeInfoValues);
+		nextAddress = address.add(1);
+	}
 
-			addr = addr.subtract(stride);
+	public void markup(Program program, TaskMonitor monitor) throws CodeUnitInsertionException {
+		if (monitor.isCancelled() || alignedLimit == null) {
+			return;
 		}
 
-		SetCommentCmd commentCmd = new SetCommentCmd(top, CommentType.PLATE, "(LSDA) Type Table");
-		commentCmd.applyTo(program);
+		if (!alignedLimit.equals(limit)) {
+			int padLength = (int) alignedLimit.subtract(limit);
+			if (padLength > 0) {
+				DataUtilities.createData(program, limit,
+					new ArrayDataType(new ByteDataType(), padLength, 1), -1,
+					ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
+				SetCommentCmd.createComment(program, limit, " -- alignment pad",
+					CommentType.EOL);
+			}
+		}
 
-		nextAddress = bottom.add(1);
+		if (!entries.isEmpty()) {
+			List<TypeEntry> ascendingEntries = new ArrayList<>(entries);
+			Collections.reverse(ascendingEntries);
+			Structure struct = new StructureDataType(CategoryPath.ROOT,
+				"LSDA_Type_Table_" + headerEncodingSuffix(), 0);
+			struct.setPackingEnabled(true);
+			struct.setExplicitPackingValue(1);
+			for (int i = 0; i < ascendingEntries.size(); i++) {
+				TypeEntry entry = ascendingEntries.get(i);
+				DataType dataType = entry.decodedValue == null
+						? encodedDataType
+						: entry.decodedValue.dataType();
+				int length = entry.decodedValue == null
+						? stride
+						: entry.decodedValue.valueLength();
+				struct.add(dataType, length, "type_reference_" + i, "Type Reference");
+			}
+			Address tableStart = ascendingEntries.get(0).address;
+			DataUtilities.createData(program, tableStart, struct, -1,
+				ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
+		}
+
+		for (TypeEntry entry : entries) {
+			if (entry.unresolved) {
+				SetCommentCmd commentCmd =
+					new SetCommentCmd(entry.address, CommentType.EOL, "Unable to resolve pointer");
+				commentCmd.applyTo(program);
+				continue;
+			}
+			SetCommentCmd.createComment(program, entry.address, "Type Reference", CommentType.EOL);
+			Address typeInfoAddress = entry.decodedValue.asAddress();
+			if (typeInfoAddress.getOffset() != 0) {
+				program.getReferenceManager().addMemoryReference(entry.address,
+					typeInfoAddress, RefType.DATA, SourceType.ANALYSIS, 0);
+			}
+		}
+
+		SetCommentCmd commentCmd =
+			new SetCommentCmd(alignedLimit, CommentType.PLATE, "(LSDA) Type Table");
+		commentCmd.applyTo(program);
 	}
 
 	private Address align4(Address addr) {
-
 		int incr = 4 - ((int) addr.getOffset() & 0x3);
-		if (incr == 4) {
-			return addr;
-		}
-
-		createAndCommentData(program, addr, new ArrayDataType(new ByteDataType(), incr, 1),
-			" -- alignment pad", CommentType.EOL);
-
-		return addr.add(incr);
-
+		return incr == 4 ? addr : addr.add(incr);
 	}
 
-	/**
-	 * Gets the address of the type information from the reference record at the specified index in 
-	 * the table.
-	 * @param index the index (1-based) of the type info table record.
-	 * @return the address of the type info.
-	 */
+	private String headerEncodingSuffix() {
+		return encodedDataType.getName().replaceAll("[^A-Za-z0-9_]", "_") + "_" + entries.size();
+	}
+
 	public Address getTypeInfoAddress(int index) {
-		if (index <= 0 || index > typeInfoAddrs.size()) {
+		if (index <= 0 || index > typeInfoValues.size()) {
 			return Address.NO_ADDRESS;
 		}
-		return typeInfoAddrs.get(index - 1); // Adjust since the array is 0 based.
+		return typeInfoValues.get(index - 1).asAddress();
 	}
 
-	/**
-	 * Gets the address after this type table.
-	 * @return the next address after this type table or null if this type table hasn't been 
-	 * created at any address yet.
-	 */
 	public Address getNextAddress() {
 		return nextAddress;
+	}
+
+	private static class TypeEntry {
+		private final Address address;
+		private DecodedValue decodedValue;
+		private boolean unresolved;
+
+		TypeEntry(Address address) {
+			this.address = address;
+		}
 	}
 }

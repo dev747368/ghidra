@@ -21,6 +21,7 @@ import org.junit.*;
 
 import generic.test.AbstractGenericTest;
 import ghidra.app.plugin.exceptionhandlers.gcc.RegionDescriptor;
+import ghidra.app.plugin.exceptionhandlers.gcc.sections.FrameRecordContainer;
 import ghidra.program.database.ProgramBuilder;
 import ghidra.program.model.address.*;
 import ghidra.program.model.listing.Program;
@@ -29,7 +30,7 @@ import ghidra.util.task.TaskMonitor;
 /**
  * Tests that an entry the type table cannot resolve costs only that entry. The type table is
  * built last, so an exception escaping it would discard the call site and action tables that
- * {@link LSDATable#create} has already finished.
+ * {@link LSDATable#read} has already parsed.
  */
 public class LSDATypeTableTest extends AbstractGenericTest {
 
@@ -58,10 +59,13 @@ public class LSDATypeTableTest extends AbstractGenericTest {
 		region.setIPRange(new AddressRangeImpl(lsda, addr(0x1100)));
 		region.setLSDAAddress(lsda);
 
-		LSDATable table = new LSDATable(TaskMonitor.DUMMY, program);
+		LSDATable table = new LSDATable(lsda);
 		int id = program.startTransaction("lsda");
 		try {
-			table.create(lsda, region);
+			FrameRecordContainer container =
+				new FrameRecordContainer(program, program.getMemory().getBlock(lsda), false);
+			table.read(container, TaskMonitor.DUMMY, region);
+			table.markup(program, TaskMonitor.DUMMY);
 		}
 		finally {
 			program.endTransaction(id, true);
